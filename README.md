@@ -4,7 +4,7 @@
   <p><strong>A simple and elegant journaling app · 纯粹、优雅的桌面沉浸式日记应用</strong></p>
   <p>
     <a href="https://github.com/met-tk/Jot/releases/latest">
-      <img src="https://img.shields.io/badge/Release-v1.7.1-107C41?style=flat-square" alt="Release v1.7.1" />
+      <img src="https://img.shields.io/badge/Release-v1.7.2-107C41?style=flat-square" alt="Release v1.7.2" />
     </a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Framework-.NET%208%20%2B%20WinUI%203-512BD4?style=flat-square" alt="Framework" />
@@ -78,7 +78,7 @@
 
 ## 下载与安装 (Installation)
 
-前往 [**Releases 页面**](https://github.com/met-tk/Jot/releases/latest) 下载最新安装包 **`Jot_Setup_v1.7.1.exe`**：
+前往 [**Releases 页面**](https://github.com/met-tk/Jot/releases/latest) 下载最新安装包 **`Jot_Setup_v1.7.2.exe`**：
 - 内置独立 .NET 8 与 Windows App SDK 运行时，**无需额外安装任何环境**，双击即可完成安装与桌面快捷方式创建。
 
 ---
@@ -91,6 +91,7 @@
 | `Ctrl + T` | 在当前光标处插入 `[HH:mm:ss]` 时间戳 |
 | `Ctrl + S` | 立即保存当前日记 |
 | `Ctrl + F` | 正文页内查找与高亮循环定位 |
+| `向下键` | 在正文中逐行下移。只有一行或已在最后一个显示行时，单按此键可将光标移到文末 |
 | `Ctrl + Z` / `Ctrl + Shift + Z` | 撤回 / 重做 |
 | `鼠标侧键 (前进 / 后退)` | 跨视图层级返回或历史页面前进/后退 |
 

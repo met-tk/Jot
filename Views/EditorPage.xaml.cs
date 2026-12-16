@@ -386,6 +386,14 @@ namespace Journal.Views
             bool isAlt = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
                           & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
 
+            if (e.Key == VirtualKey.Down && !e.Handled && !isCtrl && !isShift && !isAlt &&
+                !_isComposing && !ContentEditorBox.IsReadOnly && ContentEditorBox.FocusState != FocusState.Unfocused &&
+                TryMoveCaretToLastLineEnd())
+            {
+                e.Handled = true;
+                return;
+            }
+
             if (e.Key == VirtualKey.Escape && FindBarBorder != null && FindBarBorder.Visibility == Visibility.Visible)
             {
                 e.Handled = true;
@@ -433,6 +441,23 @@ namespace Journal.Views
                     return;
                 }
             }
+        }
+
+        private bool TryMoveCaretToLastLineEnd()
+        {
+            var selection = ContentEditorBox.Document.Selection;
+            if (selection.Length != 0) return false;
+
+            var end = selection.GetClone();
+            end.EndOf(TextRangeUnit.Story, false);
+            if (selection.StartPosition >= end.StartPosition) return false;
+
+            // 折行处的上行末和下行首共用字符位置，直接读取光标所在的显示行。
+            int line = selection.GetIndex(TextRangeUnit.Line);
+            if (line <= 0 || line != end.GetIndex(TextRangeUnit.Line)) return false;
+
+            selection.SetRange(end.StartPosition, end.StartPosition);
+            return true;
         }
 
         private void UpdateKeyboardInput()
