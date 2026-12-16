@@ -204,10 +204,13 @@ namespace Journal.Views
             }
         }
 
-        public EditorPage? CurrentEditorPage => ContentFrame.Content as EditorPage;
+        // EditorPage 使用 NavigationCacheMode.Required，切到其他页面后仍可能有待保存的正文。
+        public EditorPage? CachedEditorPage { get; private set; }
 
         private void ContentFrame_Navigated(object sender, NavigationEventArgs e)
         {
+            if (e.Content is EditorPage editor) CachedEditorPage = editor;
+
             string? matchedTag = e.SourcePageType switch
             {
                 Type t when t == typeof(EditorPage) => "Today",

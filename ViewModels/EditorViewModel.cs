@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -57,6 +59,8 @@ namespace Journal.ViewModels
 
         public async Task LoadDateAsync(DateTime date)
         {
+            // 调用方保存后可能还要异步准备贴图，此间新增的输入不能被加载结果覆盖。
+            if (HasUnsavedChanges) return;
             int version = Interlocked.Increment(ref _loadDateVersion);
             DateTime requestedDate = date.Date;
             IsLoading = true;
@@ -71,6 +75,7 @@ namespace Journal.ViewModels
                 WordCount = _storage.CalculateWordCount(content);
                 TimestampsCount = _storage.CountTimestamps(content);
 
+                ClearSaveFailure();
                 HasUnsavedChanges = false;
                 SaveStatusText = string.IsNullOrWhiteSpace(content) ? "未记录" : "已加载";
             }
@@ -270,6 +275,7 @@ namespace Journal.ViewModels
 
                 if (!hasSubstantiveContent)
                 {
+                    ClearSaveFailure();
                     // 编辑器永不自动物理删除磁盘已有文件
                     if (CurrentDate == targetDate && string.Equals(DiaryContent, raw, StringComparison.Ordinal))
                     {
@@ -280,8 +286,18 @@ namespace Journal.ViewModels
                 }
 
                 await _storage.SaveDiaryContentAsync(targetDate, raw);
-                string path = _storage.GetDiaryPath(targetDate, ensureDirectory: false);
-                await _index.SyncDiaryAsync(targetDate, raw, path);
+                ClearSaveFailure();
+
+                // 索引同步失败不影响正文落盘结果（索引可在下次启动全量扫描时自愈）
+                try
+                {
+                    string path = _storage.GetDiaryPath(targetDate, ensureDirectory: false);
+                    await _index.SyncDiaryAsync(targetDate, raw, path);
+                }
+                catch (Exception indexEx)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Index sync failed: {indexEx.Message}");
+                }
 
                 // 仅当异步落盘期间用户未切换日期且未继续输入新内容时，才清除未保存标志
                 if (CurrentDate == targetDate && string.Equals(DiaryContent, raw, StringComparison.Ordinal))
@@ -292,12 +308,73 @@ namespace Journal.ViewModels
             }
             catch (Exception ex)
             {
+                LastSaveFailed = true;
                 SaveStatusText = "保存失败";
                 System.Diagnostics.Debug.WriteLine($"Save failed: {ex.Message}");
+                LastEmergencyDraftPath = WriteEmergencyDraft(CurrentDate, DiaryContent ?? string.Empty);
+                ScheduleSaveRetry();
             }
             finally
             {
                 _saveLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// 最近一次保存是否失败（调用方据此中止切换日期 / 关闭窗口，防止静默丢稿）
+        /// </summary>
+        public bool LastSaveFailed { get; private set; }
+
+        /// <summary>
+        /// 最近一次保存失败时写入的应急草稿路径（位于 %LocalAppData%\Jot\Drafts）
+        /// </summary>
+        public string? LastEmergencyDraftPath { get; private set; }
+
+        private const int SaveRetryDelayMs = 5000;
+
+        private void ScheduleSaveRetry()
+        {
+            if (!IsAutoSaveEnabled) return;
+            lock (_timerLock)
+            {
+                // 计时器已被页面卸载 / 退出流程释放时不再重试
+                _autoSaveTimer?.Change(SaveRetryDelayMs, Timeout.Infinite);
+            }
+        }
+
+        private string? _lastEmergencyDraftContent;
+        private DateTime _lastEmergencyDraftDate;
+
+        private void ClearSaveFailure()
+        {
+            LastSaveFailed = false;
+            LastEmergencyDraftPath = null;
+            _lastEmergencyDraftContent = null;
+        }
+
+        private string? WriteEmergencyDraft(DateTime date, string content)
+        {
+            if (string.IsNullOrWhiteSpace(content)) return null;
+            if (_lastEmergencyDraftDate == date && File.Exists(LastEmergencyDraftPath) &&
+                string.Equals(_lastEmergencyDraftContent, content, StringComparison.Ordinal))
+            {
+                return LastEmergencyDraftPath;
+            }
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Jot", "Drafts");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, $"{date:yyyy-MM-dd}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.md");
+                File.WriteAllText(path, content, new UTF8Encoding(false));
+                _lastEmergencyDraftDate = date;
+                _lastEmergencyDraftContent = content;
+                return path;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Emergency draft failed: {ex.Message}");
+                return null;
             }
         }
 
@@ -340,31 +417,32 @@ namespace Journal.ViewModels
         [RelayCommand]
         public async Task GoToPreviousDayAsync()
         {
-            if (HasUnsavedChanges)
-            {
-                await SaveCurrentAsync();
-            }
+            if (!await TrySaveBeforeLeaveAsync()) return;
             await LoadDateAsync(CurrentDate.AddDays(-1));
         }
 
         [RelayCommand]
         public async Task GoToNextDayAsync()
         {
-            if (HasUnsavedChanges)
-            {
-                await SaveCurrentAsync();
-            }
+            if (!await TrySaveBeforeLeaveAsync()) return;
             await LoadDateAsync(CurrentDate.AddDays(1));
         }
 
         [RelayCommand]
         public async Task GoToTodayAsync()
         {
-            if (HasUnsavedChanges)
-            {
-                await SaveCurrentAsync();
-            }
+            if (!await TrySaveBeforeLeaveAsync()) return;
             await LoadDateAsync(DateTime.Today);
+        }
+
+        /// <summary>
+        /// 离开当前日期前保存；保存失败时返回 false，调用方应停留在当前日期以免覆盖未落盘内容
+        /// </summary>
+        public async Task<bool> TrySaveBeforeLeaveAsync()
+        {
+            if (!HasUnsavedChanges) return true;
+            await SaveCurrentAsync();
+            return !LastSaveFailed && !HasUnsavedChanges;
         }
     }
 }

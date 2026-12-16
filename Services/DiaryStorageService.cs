@@ -23,8 +23,7 @@ namespace Journal.Services
         public DiaryStorageService()
         {
             // 默认存放在 Documents/JournalData/Journals 目录下
-            string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            _baseDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(documents, "JournalData", "Journals")));
+            _baseDirectory = Path.GetFullPath(Path.Combine(JournalPaths.DataDirectory, "Journals"));
             EnsureDirectoryExists(_baseDirectory);
 
             _ = Task.Run(() =>
@@ -339,7 +338,12 @@ namespace Journal.Services
                 var files = new DirectoryInfo(TrashDirectory).GetFiles("*.trash.md");
                 foreach (var file in files)
                 {
-                    if (file.LastWriteTimeUtc < cutoffUtc)
+                    // 过期判定以文件名中的删除时间为准：同卷 File.Move 会保留原文件的 LastWriteTime，
+                    // 若按 LastWriteTime 判定，一篇很久以前编辑过的日记会在删除后被立即永久清除
+                    DateTime deletedAtUtc = TryParseTrashDeletedAt(file.Name, out var deletedAtLocal)
+                        ? deletedAtLocal.ToUniversalTime()
+                        : file.LastWriteTimeUtc;
+                    if (deletedAtUtc < cutoffUtc)
                     {
                         try
                         {
@@ -352,6 +356,20 @@ namespace Journal.Services
             }
             catch { }
             return pruned;
+        }
+
+        /// <summary>
+        /// 解析回收站文件名 {yyyy-MM-dd}_{yyyyMMdd_HHmmss}_{guid}.trash.md 中的删除时间（本地时间）
+        /// </summary>
+        private static bool TryParseTrashDeletedAt(string fileName, out DateTime deletedAt)
+        {
+            deletedAt = default;
+            string nameWithoutExt = fileName.EndsWith(".trash.md", StringComparison.OrdinalIgnoreCase)
+                ? fileName[..^".trash.md".Length]
+                : Path.GetFileNameWithoutExtension(fileName);
+            string[] parts = nameWithoutExt.Split('_');
+            return parts.Length >= 3 &&
+                   DateTime.TryParseExact($"{parts[1]}_{parts[2]}", "yyyyMMdd_HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out deletedAt);
         }
 
         public async Task<string> LoadDiaryContentAsync(DateTime date)

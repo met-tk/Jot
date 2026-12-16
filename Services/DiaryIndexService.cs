@@ -83,7 +83,7 @@ namespace Journal.Services
 
         public DiaryIndexService()
         {
-            string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JournalData");
+            string appData = JournalPaths.DataDirectory;
             if (!Directory.Exists(appData))
             {
                 Directory.CreateDirectory(appData);

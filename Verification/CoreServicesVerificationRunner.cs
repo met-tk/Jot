@@ -2,9 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
+using Journal.Controls;
 using Journal.Models;
 using Journal.Services;
+using Windows.System;
 
 namespace Journal.Verification
 {
@@ -51,11 +54,12 @@ namespace Journal.Verification
             }
 
             string sandboxRoot = Path.Combine(Path.GetTempPath(), "Jot_VerifyCore_" + Guid.NewGuid().ToString("N"));
-            string journalsDir = Path.Combine(sandboxRoot, "Journals");
+            JournalPaths.DataDirectory = sandboxRoot;
 
             try
             {
-                var storage = new DiaryStorageService(journalsDir);
+                var storage = DiaryStorageService.Instance;
+                DiaryIndexService.Instance.InitializeAsync().GetAwaiter().GetResult();
 
                 // CV1: CjkTextHelper 与字数统计准确性
                 RunTest("CV1: CJK Multi-Script Word Count & Timestamp Stripping", () =>
@@ -152,10 +156,13 @@ namespace Journal.Verification
                     storage.SaveDiaryContentAsync(targetDate, originalText).GetAwaiter().GetResult();
 
                     // 软删除移入 Trash
+                    File.SetLastWriteTimeUtc(storage.GetDiaryPath(targetDate), DateTime.UtcNow.AddYears(-1));
                     storage.DeleteDiaryFile(targetDate);
                     if (File.Exists(storage.GetDiaryPath(targetDate)))
                         throw new Exception("Original diary file should be moved out after DeleteDiaryFile");
 
+                    if (storage.PruneExpiredTrash(30) != 0)
+                        throw new Exception("Newly deleted old diary was pruned before the retention period elapsed");
                     var trashItems = storage.GetTrashItems();
                     if (trashItems.Count != 1 || trashItems[0].DiaryDate != targetDate)
                         throw new Exception($"Expected 1 trash item for {targetDate:yyyy-MM-dd}, got {trashItems.Count}");
@@ -168,6 +175,9 @@ namespace Journal.Verification
                     string restoredContent = storage.LoadDiaryContentAsync(targetDate).GetAwaiter().GetResult();
                     if (restoredContent != originalText)
                         throw new Exception("Restored content does not match original content");
+                    var restoredEntry = DiaryIndexService.Instance.GetEntryAsync(targetDate).GetAwaiter().GetResult();
+                    if (restoredEntry?.FullPath != storage.GetDiaryPath(targetDate))
+                        throw new Exception("Restored entry was not indexed in the verification directory");
 
                     // 再次删除并测试清空回收站
                     storage.DeleteDiaryFile(targetDate);
@@ -218,9 +228,86 @@ namespace Journal.Verification
                     if (resolvedStorage == null || resolvedIndex == null || resolvedWordCloud == null)
                         throw new Exception("App.GetService<T>() returned null for core registered services");
                 });
+
+                // CV8: AppSettings 边缘羽化开关默认值、旧版 JSON 兼容反序列化与 Clone 状态拷贝
+                RunTest("CV8: AppSettings IsScrollEdgeFadeEnabled Default, JSON & Clone", () =>
+                {
+                    var defaults = new AppSettings();
+                    if (!defaults.IsScrollEdgeFadeEnabled)
+                        throw new Exception("Default AppSettings.IsScrollEdgeFadeEnabled must be true");
+
+                    // 缺少 IsScrollEdgeFadeEnabled 字段的旧版 JSON 反序列化应保持默认 true
+                    const string legacyJson = """
+                        {
+                          "IsSoundEnabled": false,
+                          "ThemeAmbiance": "WarmPaper",
+                          "FontSize": 16.0
+                        }
+                        """;
+                    var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                    var deserializedLegacy = JsonSerializer.Deserialize<AppSettings>(legacyJson, jsonOptions)
+                        ?? throw new Exception("Legacy AppSettings JSON deserialized to null");
+
+                    if (!deserializedLegacy.IsScrollEdgeFadeEnabled)
+                        throw new Exception("Legacy JSON without IsScrollEdgeFadeEnabled must deserialize with true");
+
+                    // Clone() 准确拷贝 true 与 false 两种状态
+                    deserializedLegacy.IsScrollEdgeFadeEnabled = true;
+                    var clonedTrue = deserializedLegacy.Clone();
+                    if (!clonedTrue.IsScrollEdgeFadeEnabled || ReferenceEquals(clonedTrue, deserializedLegacy))
+                        throw new Exception("Clone() failed to copy IsScrollEdgeFadeEnabled=true onto new instance");
+
+                    deserializedLegacy.IsScrollEdgeFadeEnabled = false;
+                    var clonedFalse = deserializedLegacy.Clone();
+                    if (clonedFalse.IsScrollEdgeFadeEnabled || ReferenceEquals(clonedFalse, deserializedLegacy))
+                        throw new Exception("Clone() failed to copy IsScrollEdgeFadeEnabled=false onto new instance");
+
+                    // 显式序列化为 false 的 JSON 也应准确反序列化为 false
+                    const string disabledJson = """{ "IsScrollEdgeFadeEnabled": false }""";
+                    var deserializedDisabled = JsonSerializer.Deserialize<AppSettings>(disabledJson, jsonOptions)
+                        ?? throw new Exception("Disabled AppSettings JSON deserialized to null");
+                    if (deserializedDisabled.IsScrollEdgeFadeEnabled)
+                        throw new Exception("JSON with IsScrollEdgeFadeEnabled=false must deserialize as false");
+                });
+
+                RunTest("CV9: Pinyin KEAI1, key releases and rapid repeats", () =>
+                {
+                    int clicks = 0;
+                    foreach (char key in "KEAI1")
+                    {
+                        if (EditorKeyboardInput.IsKeyDown(0, 0, key) &&
+                            EditorKeyboardInput.GetSound((VirtualKey)key, composing: true) == EditorKeySound.Click)
+                            clicks++;
+                        if (EditorKeyboardInput.IsKeyDown(0, 1, key))
+                            throw new Exception("Key release produced a second click");
+                    }
+                    if (clicks != 5) throw new Exception($"KEAI1 produced {clicks} clicks");
+                    if (!EditorKeyboardInput.IsKeyDown(0x1c, 2, (ushort)VirtualKey.Enter) ||
+                        EditorKeyboardInput.IsKeyDown(0x1c, 3, (ushort)VirtualKey.Enter) ||
+                        EditorKeyboardInput.IsKeyDown(0xff, 0, 'K') || EditorKeyboardInput.IsKeyDown(0, 0, 0xff))
+                        throw new Exception("Extended key or invalid keyboard packet misclassified");
+                    for (int i = 0; i < 50; i++)
+                        if (!EditorKeyboardInput.IsKeyDown(0x25, 0, 'K'))
+                            throw new Exception("Repeated key press was suppressed");
+                });
+
+                RunTest("CV10: IME selection, newline, special and modifier keys", () =>
+                {
+                    if (EditorKeyboardInput.GetSound(VirtualKey.Enter, true) != EditorKeySound.Click ||
+                        EditorKeyboardInput.GetSound(VirtualKey.Enter, false) != EditorKeySound.Enter)
+                        throw new Exception("IME confirmation must not ring the newline bell");
+                    foreach (var key in new[] { VirtualKey.Space, VirtualKey.Tab, VirtualKey.Back, VirtualKey.Delete })
+                        if (EditorKeyboardInput.GetSound(key, true) != EditorKeySound.Special)
+                            throw new Exception($"Missing special key feedback for {key}");
+                    foreach (var key in new[] { VirtualKey.Shift, VirtualKey.Left, VirtualKey.Escape, VirtualKey.Control })
+                        if (!EditorKeyboardInput.IsKeyDown(0, 0, (ushort)key) ||
+                            EditorKeyboardInput.GetSound(key, false) != EditorKeySound.Click)
+                            throw new Exception($"Missing key feedback for {key}");
+                });
             }
             finally
             {
+                DiaryIndexService.Instance.CloseConnectionAsync().GetAwaiter().GetResult();
                 try
                 {
                     if (Directory.Exists(sandboxRoot))

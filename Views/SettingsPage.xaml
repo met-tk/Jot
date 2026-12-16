@@ -42,11 +42,11 @@
                                     <FontIcon Glyph="&#xE767;" FontSize="16" Foreground="{ThemeResource AccentFillColorDefaultBrush}"/>
                                     <TextBlock Text="打字音效" FontSize="15" FontWeight="SemiBold"/>
                                 </StackPanel>
-                                <TextBlock Text="键盘输入与回车换行时播放物理敲击声"
+                                <TextBlock Text="正文逐键发声，包含拼音和选词键"
                                            FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Margin="24,0,0,0"/>
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1" IsOn="{x:Bind ViewModel.IsSoundEnabled, Mode=TwoWay}"
-                                          OnContent="开启" OffContent="静音"/>
+                                          AutomationProperties.Name="打字音效" OnContent="" OffContent=""/>
                         </Grid>
 
                         <StackPanel Visibility="{x:Bind ViewModel.IsSoundEnabled, Mode=OneWay}" Spacing="16" Margin="0,4,0,0">
@@ -103,12 +103,22 @@
                             </Grid>
 
                             <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,4,0,0">
-                                <Button Content="试听敲击音" Style="{ThemeResource SubtleButtonStyle}" Padding="12,6"
-                                        Command="{x:Bind ViewModel.PreviewKeySoundCommand}"/>
-                                <Button Content="试听回车音" Style="{ThemeResource SubtleButtonStyle}" Padding="12,6"
-                                        Command="{x:Bind ViewModel.PreviewEnterSoundCommand}"/>
-                                <Button Content="试听保存音" Style="{ThemeResource SubtleButtonStyle}" Padding="12,6"
-                                        Command="{x:Bind ViewModel.PreviewSaveSoundCommand}"/>
+                                <Button Style="{ThemeResource SubtleButtonStyle}" Padding="12,6"
+                                        AutomationProperties.Name="试听敲击音" ToolTipService.ToolTip="试听敲击音"
+                                        Command="{x:Bind ViewModel.PreviewKeySoundCommand}">
+                                    <FontIcon Glyph="&#xE765;" FontSize="16"/>
+                                </Button>
+                                <Button Style="{ThemeResource SubtleButtonStyle}" Padding="12,6"
+                                        AutomationProperties.Name="试听回车音" ToolTipService.ToolTip="试听回车音"
+                                        Command="{x:Bind ViewModel.PreviewEnterSoundCommand}">
+                                    <Path Data="M 15,2 V 9 H 1 M 6,4 L 1,9 L 6,14" Stroke="{ThemeResource TextFillColorPrimaryBrush}"
+                                          StrokeThickness="1.5" StrokeLineJoin="Round"/>
+                                </Button>
+                                <Button Style="{ThemeResource SubtleButtonStyle}" Padding="12,6"
+                                        AutomationProperties.Name="试听保存音" ToolTipService.ToolTip="试听保存音"
+                                        Command="{x:Bind ViewModel.PreviewSaveSoundCommand}">
+                                    <FontIcon Glyph="&#xE74E;" FontSize="16"/>
+                                </Button>
                             </StackPanel>
                         </StackPanel>
                     </StackPanel>
@@ -121,7 +131,7 @@
                     <StackPanel Spacing="16">
                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                             <FontIcon Glyph="&#xE945;" FontSize="16" Foreground="{ThemeResource AccentFillColorDefaultBrush}"/>
-                            <TextBlock Text="书写反馈" FontSize="15" FontWeight="SemiBold"/>
+                            <TextBlock Text="书写与阅读交互" FontSize="15" FontWeight="SemiBold"/>
                         </StackPanel>
 
                         <!-- 字纸轻微震动反馈 -->
@@ -136,7 +146,18 @@
                                            FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}"/>
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1" IsOn="{x:Bind ViewModel.IsHapticVibrationEnabled, Mode=TwoWay}"
-                                          OnContent="开启" OffContent="关闭"/>
+                                          AutomationProperties.Name="纸面回弹动效" OnContent="" OffContent=""/>
+                        </Grid>
+
+                        <!-- 阅读边缘羽化 -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="阅读边缘渐隐" FontSize="13" FontWeight="Medium" VerticalAlignment="Center"/>
+                            <ToggleSwitch Grid.Column="1" IsOn="{x:Bind ViewModel.IsScrollEdgeFadeEnabled, Mode=TwoWay}"
+                                          AutomationProperties.Name="阅读边缘渐隐" OnContent="" OffContent=""/>
                         </Grid>
                     </StackPanel>
                 </Border>

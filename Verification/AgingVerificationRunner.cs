@@ -10,6 +10,7 @@ using Microsoft.Graphics.Canvas.Effects;
 using Microsoft.UI.Composition;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
+using Journal.Controls;
 using Journal.Models;
 using Journal.Services;
 
@@ -1290,6 +1291,84 @@ namespace Journal.Verification
                     throw new Exception($"Ink weathering intensity not monotonically increasing: i30={i30}, i365={i365}, i1825={i1825}");
                 if (i1825 > AgingConstants.MaxAgingSaturation)
                     throw new Exception($"Ink weathering exceeded saturation ceiling {AgingConstants.MaxAgingSaturation}: got {i1825}");
+            });
+
+            // ---------------------------------------------------------------------------------
+            // M3_7: ScrollEdgeFadeMask 动态羽化边界感知、开关切换与极端窗口尺寸鲁棒性
+            // ---------------------------------------------------------------------------------
+            RunTest("M3_7: ScrollEdgeFadeMask Boundary, Toggle & Extreme Viewport", () =>
+            {
+                var queue = Microsoft.UI.Dispatching.DispatcherQueueController.CreateOnCurrentThread();
+                try
+                {
+                    using var compositor = new Compositor();
+                    using var sourceBrush = compositor.CreateColorBrush(Windows.UI.Color.FromArgb(255, 250, 248, 245));
+                    using var fadeMask = new ScrollEdgeFadeMask(compositor, sourceBrush);
+
+                    if (!fadeMask.IsEnabled)
+                        throw new Exception("ScrollEdgeFadeMask should be enabled by default");
+                    if (ReferenceEquals(fadeMask.OutputBrush, sourceBrush) || fadeMask.OutputBrush is not CompositionMaskBrush maskBrush)
+                        throw new Exception("Enabled ScrollEdgeFadeMask.OutputBrush must be a CompositionMaskBrush");
+                    if (maskBrush.Mask is not CompositionLinearGradientBrush gradient || gradient.ColorStops.Count != 8)
+                        throw new Exception("ScrollEdgeFadeMask mask must be an 8-stop smoothstep CompositionLinearGradientBrush");
+
+                    // 1. 单屏无需滚动（scrollableHeight <= 1）：顶底边缘均不透明（无羽化）
+                    fadeMask.Update(viewportHeight: 600, verticalOffset: 0, scrollableHeight: 0);
+                    if (gradient.ColorStops[0].Color.A != 255 || gradient.ColorStops[7].Color.A != 255)
+                        throw new Exception($"Single-screen (scrollable=0) must be opaque at edges, got topA={gradient.ColorStops[0].Color.A}, bottomA={gradient.ColorStops[7].Color.A}");
+
+                    fadeMask.Update(viewportHeight: 600, verticalOffset: 0.5, scrollableHeight: 1.0);
+                    if (gradient.ColorStops[0].Color.A != 255 || gradient.ColorStops[7].Color.A != 255)
+                        throw new Exception($"Single-screen (scrollable=1.0) must be opaque at edges, got topA={gradient.ColorStops[0].Color.A}, bottomA={gradient.ColorStops[7].Color.A}");
+
+                    // 2. 可滚动文档：顶部 (0) -> 中段 (100) -> 底部 (scrollableHeight=300)
+                    const double scrollableHeight = 300.0;
+                    fadeMask.Update(viewportHeight: 600, verticalOffset: 0, scrollableHeight: scrollableHeight);
+                    if (gradient.ColorStops[0].Color.A != 255 || gradient.ColorStops[7].Color.A != 0)
+                        throw new Exception($"At top (offset=0), expected topA=255 & bottomA=0, got topA={gradient.ColorStops[0].Color.A}, bottomA={gradient.ColorStops[7].Color.A}");
+                    if (!(gradient.ColorStops[4].Color.A == 255 && gradient.ColorStops[4].Color.A > gradient.ColorStops[5].Color.A &&
+                          gradient.ColorStops[5].Color.A > gradient.ColorStops[6].Color.A && gradient.ColorStops[6].Color.A > gradient.ColorStops[7].Color.A))
+                        throw new Exception("Bottom smoothstep curve must decrease monotonically from inner to outer edge");
+
+                    fadeMask.Update(viewportHeight: 600, verticalOffset: 100, scrollableHeight: scrollableHeight);
+                    if (gradient.ColorStops[0].Color.A != 0 || gradient.ColorStops[7].Color.A != 0)
+                        throw new Exception($"At middle (offset=100), expected topA=0 & bottomA=0, got topA={gradient.ColorStops[0].Color.A}, bottomA={gradient.ColorStops[7].Color.A}");
+                    if (!(gradient.ColorStops[0].Color.A < gradient.ColorStops[1].Color.A && gradient.ColorStops[1].Color.A < gradient.ColorStops[2].Color.A &&
+                          gradient.ColorStops[2].Color.A < gradient.ColorStops[3].Color.A && gradient.ColorStops[3].Color.A == 255))
+                        throw new Exception("Top smoothstep curve must increase monotonically from outer to inner edge");
+
+                    // 开关切换校验：SetEnabled(false) 切回原始 sourceBrush，SetEnabled(true) 恢复遮罩画刷
+                    if (!fadeMask.SetEnabled(false) || fadeMask.IsEnabled)
+                        throw new Exception("SetEnabled(false) failed to disable ScrollEdgeFadeMask");
+                    if (!ReferenceEquals(fadeMask.OutputBrush, sourceBrush))
+                        throw new Exception("When disabled, OutputBrush must return exact sourceBrush instance");
+                    if (fadeMask.SetEnabled(false))
+                        throw new Exception("Redundant SetEnabled(false) should return false");
+
+                    if (!fadeMask.SetEnabled(true) || !fadeMask.IsEnabled)
+                        throw new Exception("SetEnabled(true) failed to re-enable ScrollEdgeFadeMask");
+                    if (ReferenceEquals(fadeMask.OutputBrush, sourceBrush) || !ReferenceEquals(fadeMask.OutputBrush, maskBrush))
+                        throw new Exception("When re-enabled, OutputBrush must restore CompositionMaskBrush");
+
+                    fadeMask.Update(viewportHeight: 600, verticalOffset: scrollableHeight, scrollableHeight: scrollableHeight);
+                    if (gradient.ColorStops[0].Color.A != 0 || gradient.ColorStops[7].Color.A != 255)
+                        throw new Exception($"At bottom (offset={scrollableHeight}), expected topA=0 & bottomA=255, got topA={gradient.ColorStops[0].Color.A}, bottomA={gradient.ColorStops[7].Color.A}");
+
+                    // 3. 极端窗口尺寸（viewportHeight = 0 / 20 与 topPad = 18, bottomPad = 44）无异常且 8 止点严格有序
+                    fadeMask.Update(viewportHeight: 0, verticalOffset: 0, scrollableHeight: 200, topPad: 18, bottomPad: 44);
+                    fadeMask.Update(viewportHeight: 20, verticalOffset: 10, scrollableHeight: 200, topPad: 18, bottomPad: 44);
+
+                    for (int i = 0; i < 7; i++)
+                    {
+                        float a = gradient.ColorStops[i].Offset;
+                        float b = gradient.ColorStops[i + 1].Offset;
+                        if (a < 0f || b > 1f || a >= b)
+                            throw new Exception($"Extreme viewport produced disordered gradient stop [{i}]={a}, [{i + 1}]={b}");
+                    }
+
+                    fadeMask.Update(viewportHeight: 600, verticalOffset: 100, scrollableHeight: 200, topPad: 18, bottomPad: 44);
+                }
+                finally { queue.ShutdownQueue(); }
             });
 
             Console.WriteLine();

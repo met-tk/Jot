@@ -13,7 +13,19 @@ internal static class InkWeatheringEffect
 {
     public static AlphaMaskEffect Create(IGraphicsEffectSource editor, IGraphicsEffectSource wear, bool dark,
         float strength = 0)
+        => CreateCore(editor, wear, dark, strength, includeErosionParameter: true);
+
+    /// <summary>
+    /// 静态强度图构建（用于实时滚动渲染）：将强度系数直接折叠进反相遮罩矩阵，减少一轮全视口离屏渲染 Pass。
+    /// </summary>
+    public static AlphaMaskEffect CreateStatic(IGraphicsEffectSource editor, IGraphicsEffectSource wear, bool dark,
+        float strength)
+        => CreateCore(editor, wear, dark, strength, includeErosionParameter: false);
+
+    private static AlphaMaskEffect CreateCore(IGraphicsEffectSource editor, IGraphicsEffectSource wear, bool dark,
+        float strength, bool includeErosionParameter)
     {
+        float clampedStrength = Math.Clamp(strength, 0f, 1f);
         var inkGate = new ColorMatrixEffect
         {
             Source = editor,
@@ -24,18 +36,31 @@ internal static class InkWeatheringEffect
                 ? new Matrix5x4 { M14 = 6.063f, M24 = 3.576f, M34 = -4.639f, M54 = -0.8f }
                 : new Matrix5x4 { M14 = 4.1496f, M24 = -2.8608f, M34 = -5.2888f, M54 = 3f }
         };
-        var erosion = new OpacityEffect
+        var maskedWear = new AlphaMaskEffect { Source = wear, AlphaMask = inkGate };
+        IGraphicsEffectSource retainedSource;
+        float erosionWeight;
+        if (includeErosionParameter)
         {
-            Name = "Erosion",
-            Opacity = Math.Clamp(strength, 0, 1),
-            Source = new AlphaMaskEffect { Source = wear, AlphaMask = inkGate }
-        };
+            retainedSource = new OpacityEffect
+            {
+                Name = "Erosion",
+                Opacity = clampedStrength,
+                Source = maskedWear
+            };
+            erosionWeight = 1f;
+        }
+        else
+        {
+            retainedSource = maskedWear;
+            erosionWeight = clampedStrength;
+        }
+
         var retainedInk = new ColorMatrixEffect
         {
-            Source = erosion,
+            Source = retainedSource,
             AlphaMode = CanvasAlphaMode.Premultiplied,
             ClampOutput = true,
-            ColorMatrix = new Matrix5x4 { M44 = -1, M54 = 1 }
+            ColorMatrix = new Matrix5x4 { M44 = -erosionWeight, M54 = 1f }
         };
         // A_out = A_editor * (1 - strength * wear * inkGate).
         return new AlphaMaskEffect { Source = editor, AlphaMask = retainedInk };

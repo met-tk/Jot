@@ -20,7 +20,6 @@
                         <AdaptiveTrigger MinWindowWidth="850"/>
                     </VisualState.StateTriggers>
                     <VisualState.Setters>
-                        <Setter Target="TimestampButtonText.Visibility" Value="Visible"/>
                         <Setter Target="SyncDotTextBlock.Visibility" Value="Visible"/>
                         <Setter Target="SaveStatusTextBlock.Visibility" Value="Visible"/>
                         <Setter Target="TimestampButton.Padding" Value="12,6"/>
@@ -31,7 +30,6 @@
                         <AdaptiveTrigger MinWindowWidth="0"/>
                     </VisualState.StateTriggers>
                     <VisualState.Setters>
-                        <Setter Target="TimestampButtonText.Visibility" Value="Collapsed"/>
                         <Setter Target="SyncDotTextBlock.Visibility" Value="Collapsed"/>
                         <Setter Target="SaveStatusTextBlock.Visibility" Value="Collapsed"/>
                         <Setter Target="TimestampButton.Padding" Value="8,6"/>
@@ -64,15 +62,17 @@
                     <StackPanel Orientation="Horizontal" Spacing="4" Margin="12,0,0,0">
                         <Button Style="{ThemeResource SubtleButtonStyle}" Padding="6,4"
                                 Command="{x:Bind ViewModel.GoToPreviousDayCommand}"
-                                ToolTipService.ToolTip="前一天">
+                                AutomationProperties.Name="前一天" ToolTipService.ToolTip="前一天">
                             <FontIcon Glyph="&#xE76B;" FontSize="11"/>
                         </Button>
-                        <Button Content="今天" Style="{ThemeResource SubtleButtonStyle}" Padding="8,4"
+                        <Button Style="{ThemeResource SubtleButtonStyle}" Padding="8,4"
                                 Command="{x:Bind ViewModel.GoToTodayCommand}"
-                                ToolTipService.ToolTip="回到今天"/>
+                                AutomationProperties.Name="回到今天" ToolTipService.ToolTip="回到今天">
+                            <FontIcon Glyph="&#xE787;" FontSize="15"/>
+                        </Button>
                         <Button Style="{ThemeResource SubtleButtonStyle}" Padding="6,4"
                                 Command="{x:Bind ViewModel.GoToNextDayCommand}"
-                                ToolTipService.ToolTip="后一天">
+                                AutomationProperties.Name="后一天" ToolTipService.ToolTip="后一天">
                             <FontIcon Glyph="&#xE76C;" FontSize="11"/>
                         </Button>
                     </StackPanel>
@@ -97,49 +97,38 @@
                     <!-- 自动保存切换按钮 -->
                     <ToggleButton IsChecked="{x:Bind ViewModel.IsAutoSaveEnabled, Mode=TwoWay}"
                                   Style="{ThemeResource DefaultToggleButtonStyle}" Padding="8,5"
-                                  ToolTipService.ToolTip="自动保存 (停顿后自动保存)">
-                        <StackPanel Orientation="Horizontal" Spacing="4">
-                            <FontIcon Glyph="&#xE895;" FontSize="11"/>
-                            <TextBlock Text="自动保存" FontSize="11"/>
-                        </StackPanel>
+                                  AutomationProperties.Name="自动保存" ToolTipService.ToolTip="自动保存">
+                        <FontIcon Glyph="&#xE895;" FontSize="15"/>
                     </ToggleButton>
 
                     <!-- 页内查找按钮 (Ctrl+F) -->
                     <Button Style="{ThemeResource SubtleButtonStyle}" Padding="8,5"
                             Click="OpenFindBarButton_Click"
-                            ToolTipService.ToolTip="页内查找 (Ctrl+F)">
-                        <StackPanel Orientation="Horizontal" Spacing="4">
-                            <FontIcon Glyph="&#xE721;" FontSize="11"/>
-                            <TextBlock Text="查找" FontSize="11"/>
-                        </StackPanel>
+                            AutomationProperties.Name="页内查找" ToolTipService.ToolTip="页内查找 (Ctrl+F)">
+                        <FontIcon Glyph="&#xE721;" FontSize="15"/>
                     </Button>
 
                     <!-- 手动保存按钮 (Ctrl+S) -->
                     <Button Style="{ThemeResource SubtleButtonStyle}" Padding="8,5"
                             Click="ManualSaveButton_Click"
-                            ToolTipService.ToolTip="保存日记 (Ctrl+S)">
-                        <StackPanel Orientation="Horizontal" Spacing="4">
-                            <FontIcon Glyph="&#xE74E;" FontSize="12"/>
-                            <TextBlock Text="保存" FontSize="11"/>
-                        </StackPanel>
+                            AutomationProperties.Name="保存日记" ToolTipService.ToolTip="保存日记 (Ctrl+S)">
+                        <FontIcon Glyph="&#xE74E;" FontSize="15"/>
                     </Button>
 
                     <!-- 插入时间戳按钮 (Ctrl+T) -->
                     <Button x:Name="TimestampButton" Style="{ThemeResource AccentButtonStyle}" Padding="12,6"
                             BorderThickness="0" CornerRadius="6"
                             Click="TimestampButton_Click"
-                            ToolTipService.ToolTip="插入时间戳 (Ctrl+T)">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE823;" FontSize="13"/>
-                            <TextBlock x:Name="TimestampButtonText" Text="时间戳" FontSize="12" FontWeight="SemiBold"/>
-                        </StackPanel>
+                            AutomationProperties.Name="插入时间戳" ToolTipService.ToolTip="插入时间戳 (Ctrl+T)">
+                        <FontIcon Glyph="&#xE823;" FontSize="15"/>
                     </Button>
                 </StackPanel>
             </Grid>
         </Border>
 
         <!-- 编辑器保持视口大小；超长正文交给同一个 RichEditBox 滚动，避免为整篇文章分配巨幅遮罩表面。 -->
-        <Grid x:Name="EditorViewport" Grid.Row="1" Padding="24,16,24,36"
+        <Grid x:Name="EditorViewport" Grid.Row="1" Padding="24,14,24,12"
+              Background="Transparent"
               SizeChanged="EditorViewport_SizeChanged">
             <Grid x:Name="EditorPaperContainer" MaxWidth="860" HorizontalAlignment="Center">
                 <!-- 字形与风化遮罩始终来自同一个原生排版视口。 -->
@@ -152,7 +141,7 @@
                              Background="Transparent"
                              BorderThickness="0"
                              CornerRadius="0"
-                             Padding="16,20"
+                             Padding="20,18,26,28"
                              ScrollViewer.VerticalScrollBarVisibility="Hidden"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                              ScrollViewer.VerticalScrollMode="Enabled"
@@ -180,6 +169,10 @@
                         VerticalAlignment="Stretch"
                         IsHitTestVisible="False"
                         CornerRadius="4" />
+
+                <!-- 极简隐匿式右侧阅读进度丝线 -->
+                <controls:MinimalScrollRail x:Name="EditorScrollRail"
+                                            Margin="0,6,0,16" />
             </Grid>
 
             <!-- 极简页内查找浮层 (Ctrl+F 呼出，Esc 关闭) -->
@@ -209,17 +202,17 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     <Button Style="{ThemeResource SubtleButtonStyle}" Padding="6,4"
                             Click="FindPreviousButton_Click"
-                            ToolTipService.ToolTip="上一个匹配 (Shift+Enter)">
+                            AutomationProperties.Name="上一个匹配" ToolTipService.ToolTip="上一个匹配 (Shift+Enter)">
                         <FontIcon Glyph="&#xE70E;" FontSize="10"/>
                     </Button>
                     <Button Style="{ThemeResource SubtleButtonStyle}" Padding="6,4"
                             Click="FindNextButton_Click"
-                            ToolTipService.ToolTip="下一个匹配 (Enter)">
+                            AutomationProperties.Name="下一个匹配" ToolTipService.ToolTip="下一个匹配 (Enter)">
                         <FontIcon Glyph="&#xE70D;" FontSize="10"/>
                     </Button>
                     <Button Style="{ThemeResource SubtleButtonStyle}" Padding="6,4"
                             Click="CloseFindBarButton_Click"
-                            ToolTipService.ToolTip="关闭查找 (Esc)">
+                            AutomationProperties.Name="关闭查找" ToolTipService.ToolTip="关闭查找 (Esc)">
                         <FontIcon Glyph="&#xE711;" FontSize="10"/>
                     </Button>
                 </StackPanel>

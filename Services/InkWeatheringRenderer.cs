@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Threading.Tasks;
+using Journal.Controls;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.UI.Composition;
 using Microsoft.Graphics.DirectX;
@@ -16,21 +17,35 @@ namespace Journal.Services;
 // per-keystroke bitmap capture, or focus-dependent renderer switch is involved.
 internal sealed class InkWeatheringRenderer : IDisposable
 {
+    private const double MaxPreRenderedSurfacePixels = 8192.0;
+
     private readonly FrameworkElement _editor;
     private readonly FrameworkElement _host;
+    private readonly Visual _nativeVisual;
     private readonly Compositor _compositor;
     private readonly CanvasDevice _device;
     private readonly CompositionGraphicsDevice _graphics;
     private readonly CompositionDrawingSurface _wearSurface;
     private readonly CompositionSurfaceBrush _wearBrush;
     private readonly CompositionVisualSurface _editorSurface;
+    private readonly ExpressionAnimation _editorSizeAnimation;
     private readonly CompositionSurfaceBrush _editorBrush;
+    private readonly ScrollEdgeFadeMask _edgeFadeMask;
     private readonly SpriteVisual _output;
-    private CompositionEffectBrush _effect;
+    private CompositionEffectBrush? _effect;
     private CanvasBitmap? _texture;
+    private CanvasBitmap? _renderedTextureRef;
     private bool _dark;
     private float _strength;
+    private float _effectStrength = -1f;
+    private bool _effectDark;
+    private bool _isRedirected;
     private double _offset;
+    private bool _isPreRenderedTiledSurface;
+    private double _renderedTileWidth;
+    private double _renderedTileHeight;
+    private double _renderedScale;
+    private double _renderedPeriod;
     private XamlRoot? _xamlRoot;
     private bool _isDisposed;
 
@@ -40,8 +55,8 @@ internal sealed class InkWeatheringRenderer : IDisposable
     {
         _editor = editor;
         _host = host;
-        var nativeVisual = ElementCompositionPreview.GetElementVisual(editor);
-        _compositor = nativeVisual.Compositor;
+        _nativeVisual = ElementCompositionPreview.GetElementVisual(editor);
+        _compositor = _nativeVisual.Compositor;
         _device = CanvasDevice.GetSharedDevice();
         _graphics = CanvasComposition.CreateCompositionGraphicsDevice(_compositor, _device);
         _wearSurface = _graphics.CreateDrawingSurface(new Size(1, 1),
@@ -49,26 +64,29 @@ internal sealed class InkWeatheringRenderer : IDisposable
         using (var drawing = CanvasComposition.CreateDrawingSession(_wearSurface))
             drawing.Clear(Microsoft.UI.Colors.Transparent);
         _wearBrush = _compositor.CreateSurfaceBrush(_wearSurface);
-        // 必须保持 Fill：当今日日记免老化（_texture == null）时，1x1 透明 _wearSurface 需铺满整个视口，
-        // 否则 AlphaMaskEffect 的有效边界会坍缩为左上角 1x1 像素导致编辑器正文被裁切隐藏。
+        // 必须显式固定左上角对齐 (0, 0)：CompositionSurfaceBrush 默认 (0.5, 0.5) 居中对齐，
+        // 在高 DPI 缩放下叠加纵向滚动平移 TransformMatrix 时会把有限表面底边拽入视口中部导致正文半屏裁切。
+        _wearBrush.HorizontalAlignmentRatio = 0f;
+        _wearBrush.VerticalAlignmentRatio = 0f;
+        // 非平铺状态下保持 Fill，避免 1x1 透明 _wearSurface 收缩 AlphaMaskEffect 边界。
         _wearBrush.Stretch = CompositionStretch.Fill;
+        _wearBrush.BitmapInterpolationMode = CompositionBitmapInterpolationMode.Linear;
 
         _editorSurface = _compositor.CreateVisualSurface();
-        _editorSurface.SourceVisual = nativeVisual;
-        using var sourceSize = _compositor.CreateExpressionAnimation("source.Size");
-        sourceSize.SetReferenceParameter("source", nativeVisual);
-        _editorSurface.StartAnimation("SourceSize", sourceSize);
+        _editorSizeAnimation = _compositor.CreateExpressionAnimation("source.Size");
+        _editorSizeAnimation.SetReferenceParameter("source", _nativeVisual);
+        _editorSurface.StartAnimation("SourceSize", _editorSizeAnimation);
         _editorBrush = _compositor.CreateSurfaceBrush(_editorSurface);
         _editorBrush.Stretch = CompositionStretch.Fill;
 
-        _effect = CreateEffect(false);
+        _edgeFadeMask = new ScrollEdgeFadeMask(_compositor, _editorBrush);
+        _edgeFadeMask.SetEnabled(AppSettingsService.Instance.CurrentSettings.IsScrollEdgeFadeEnabled);
+
         _output = _compositor.CreateSpriteVisual();
         _output.RelativeSizeAdjustment = Vector2.One;
-        _output.Brush = _effect;
         ElementCompositionPreview.SetElementChildVisual(host, _output);
-        // CompositionVisualSurface ignores the source root's opacity. This is
-        // the same redirection pattern used by WinUI Gallery's OpacityMaskView.
-        nativeVisual.Opacity = 0;
+
+        UpdateRenderPipeline();
 
         editor.SizeChanged += OnEditorSizeChanged;
         editor.Loaded += OnEditorLoaded;
@@ -102,16 +120,65 @@ internal sealed class InkWeatheringRenderer : IDisposable
         }
     }
 
-    private CompositionEffectBrush CreateEffect(bool dark)
+    private CompositionEffectBrush CreateEffect(bool dark, float strength)
     {
-        var graph = InkWeatheringEffect.Create(new CompositionEffectSourceParameter("Editor"),
-            new CompositionEffectSourceParameter("Wear"), dark);
-        using var factory = _compositor.CreateEffectFactory(graph, new[] { "Erosion.Opacity" });
+        var graph = InkWeatheringEffect.CreateStatic(new CompositionEffectSourceParameter("Editor"),
+            new CompositionEffectSourceParameter("Wear"), dark, strength);
+        using var factory = _compositor.CreateEffectFactory(graph);
         var brush = factory.CreateBrush();
         brush.SetSourceParameter("Editor", _editorBrush);
         brush.SetSourceParameter("Wear", _wearBrush);
-        brush.Properties.InsertScalar("Erosion.Opacity", _strength);
         return brush;
+    }
+
+    private void UpdateRenderPipeline()
+    {
+        bool needsEffect = _strength > 0.0001f;
+        bool needsFade = _edgeFadeMask.IsEnabled;
+        bool shouldRedirect = needsEffect || needsFade;
+
+        if (!shouldRedirect)
+        {
+            _output.IsVisible = false;
+            _nativeVisual.Opacity = 1f;
+            if (_isRedirected)
+            {
+                _editorSurface.SourceVisual = null;
+                _isRedirected = false;
+            }
+            return;
+        }
+
+        if (needsEffect)
+        {
+            if (_effect == null || _effectDark != _dark || Math.Abs(_effectStrength - _strength) > 0.001f)
+            {
+                var next = CreateEffect(_dark, _strength);
+                var old = _effect;
+                _effect = next;
+                _effectDark = _dark;
+                _effectStrength = _strength;
+                _edgeFadeMask.SetSourceBrush(next);
+                old?.Dispose();
+            }
+            else
+            {
+                _edgeFadeMask.SetSourceBrush(_effect);
+            }
+        }
+        else
+        {
+            _edgeFadeMask.SetSourceBrush(_editorBrush);
+        }
+
+        _output.Brush = _edgeFadeMask.OutputBrush;
+        _output.IsVisible = true;
+        if (!_isRedirected)
+        {
+            _editorSurface.SourceVisual = _nativeVisual;
+            _nativeVisual.Opacity = 0f;
+            _isRedirected = true;
+        }
     }
 
     public void SetAppearance(double strength, bool dark)
@@ -119,24 +186,36 @@ internal sealed class InkWeatheringRenderer : IDisposable
         if (_isDisposed) return;
         float prevStrength = _strength;
         _strength = (float)Math.Clamp(strength, 0, 1);
-        if (_dark != dark)
-        {
-            var next = CreateEffect(dark);
-            var old = _effect;
-            _effect = next;
-            _output.Brush = next;
-            _dark = dark;
-            old.Dispose();
-        }
-        else
-        {
-            _effect.Properties.InsertScalar("Erosion.Opacity", _strength);
-        }
+        _dark = dark;
 
-        if (prevStrength <= 0.0001f && _strength > 0.0001f && _texture != null)
+        if (_strength <= 0.0001f)
+        {
+            _wearBrush.HorizontalAlignmentRatio = 0f;
+            _wearBrush.VerticalAlignmentRatio = 0f;
+            _wearBrush.Stretch = CompositionStretch.Fill;
+            _wearBrush.TransformMatrix = Matrix3x2.Identity;
+        }
+        else if (prevStrength <= 0.0001f && _texture != null)
         {
             DrawTexture();
         }
+
+        UpdateRenderPipeline();
+    }
+
+    public void SetEdgeFadeEnabled(bool enabled)
+    {
+        if (_isDisposed) return;
+        if (_edgeFadeMask.SetEnabled(enabled))
+        {
+            UpdateRenderPipeline();
+        }
+    }
+
+    public void UpdateScrollFadeMetrics(double viewportHeight, double verticalOffset, double scrollableHeight, double topPad, double bottomPad)
+    {
+        if (_isDisposed) return;
+        _edgeFadeMask.Update(viewportHeight, verticalOffset, scrollableHeight, topPad, bottomPad);
     }
 
     public async Task<CanvasBitmap> LoadTextureAsync(string path)
@@ -151,6 +230,8 @@ internal sealed class InkWeatheringRenderer : IDisposable
         }
         var old = _texture;
         _texture = texture;
+        _isPreRenderedTiledSurface = false;
+        _renderedTextureRef = null;
         DrawTexture();
         old?.Dispose();
     }
@@ -159,29 +240,106 @@ internal sealed class InkWeatheringRenderer : IDisposable
     {
         if (_isDisposed || Math.Abs(_offset - offset) < 0.01) return;
         _offset = offset;
-        // 当日日记（免老化，_strength == 0）滚动时无需重绘磨损贴图表面
+        // 当日日记（免老化，_strength == 0）滚动时无需重绘或偏移磨损贴图表面
         if (_strength <= 0.0001f || _texture == null) return;
+
+        if (_isPreRenderedTiledSurface)
+        {
+            ApplyWearTileOffset();
+            return;
+        }
+
         DrawTexture();
     }
 
     private void RootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => DrawTexture();
 
+    private void ApplyWearTileOffset()
+    {
+        if (!_isPreRenderedTiledSurface || _renderedPeriod <= 0 || _renderedScale <= 0) return;
+        double wrapped = ((_offset % _renderedPeriod) + _renderedPeriod) % _renderedPeriod;
+        _wearBrush.HorizontalAlignmentRatio = 0f;
+        _wearBrush.VerticalAlignmentRatio = 0f;
+        _wearBrush.Stretch = CompositionStretch.None;
+        _wearBrush.TransformMatrix = Matrix3x2.CreateScale((float)(1.0 / _renderedScale)) *
+            Matrix3x2.CreateTranslation(0f, -(float)wrapped);
+    }
+
     private void DrawTexture()
     {
-        if (_isDisposed || _texture == null || _editor.ActualWidth <= 0 || _editor.ActualHeight <= 0) return;
+        if (_isDisposed || _texture == null || _strength <= 0.0001f ||
+            _editor.ActualWidth <= 0 || _editor.ActualHeight <= 0)
+        {
+            return;
+        }
+
         try
         {
             double scale = Math.Max(0.1, _editor.XamlRoot?.RasterizationScale ?? 1.0);
-            var size = new Size(
-                Math.Max(1, Math.Ceiling(_editor.ActualWidth * scale)),
-                Math.Max(1, Math.Ceiling(_editor.ActualHeight * scale)));
-            if (_wearSurface.Size != size)
-                _wearSurface.Resize(new Windows.Graphics.SizeInt32((int)size.Width, (int)size.Height));
-            using var drawing = CanvasComposition.CreateDrawingSession(_wearSurface);
-            drawing.Clear(Microsoft.UI.Colors.Transparent);
-            drawing.Transform = Matrix3x2.CreateScale((float)scale);
-            using var tile = InkWeatheringEffect.CreateTileBrush(_device, _texture, _offset);
-            drawing.FillRectangle(new Rect(0, 0, _editor.ActualWidth, _editor.ActualHeight), tile);
+            double width = _editor.ActualWidth;
+            double height = _editor.ActualHeight;
+            double period = InkWeatheringEffect.GetVerticalPeriod(_texture);
+            double tiledWidth = width + 2.0;
+            double tiledLogicalHeight = period + height + 4.0;
+
+            if (Math.Ceiling(tiledLogicalHeight * scale) <= MaxPreRenderedSurfacePixels)
+            {
+                if (_isPreRenderedTiledSurface &&
+                    ReferenceEquals(_renderedTextureRef, _texture) &&
+                    _renderedTileWidth >= width &&
+                    Math.Abs(_renderedTileWidth - tiledWidth) < 2.5 &&
+                    _renderedTileHeight >= tiledLogicalHeight - 0.5 &&
+                    Math.Abs(_renderedTileHeight - tiledLogicalHeight) < 2.5 &&
+                    Math.Abs(_renderedScale - scale) < 0.001 &&
+                    Math.Abs(_renderedPeriod - period) < 0.01)
+                {
+                    ApplyWearTileOffset();
+                    return;
+                }
+
+                var size = new Size(
+                    Math.Max(1, Math.Ceiling(tiledWidth * scale)),
+                    Math.Max(1, Math.Ceiling(tiledLogicalHeight * scale)));
+                if (_wearSurface.Size != size)
+                    _wearSurface.Resize(new Windows.Graphics.SizeInt32((int)size.Width, (int)size.Height));
+
+                using (var drawing = CanvasComposition.CreateDrawingSession(_wearSurface))
+                {
+                    drawing.Clear(Microsoft.UI.Colors.Transparent);
+                    drawing.Transform = Matrix3x2.CreateScale((float)scale);
+                    using var tile = InkWeatheringEffect.CreateTileBrush(_device, _texture, 0.0);
+                    drawing.FillRectangle(new Rect(0, 0, tiledWidth, tiledLogicalHeight), tile);
+                }
+
+                _isPreRenderedTiledSurface = true;
+                _renderedTextureRef = _texture;
+                _renderedTileWidth = tiledWidth;
+                _renderedTileHeight = tiledLogicalHeight;
+                _renderedScale = scale;
+                _renderedPeriod = period;
+                ApplyWearTileOffset();
+            }
+            else
+            {
+                _isPreRenderedTiledSurface = false;
+                _renderedTextureRef = null;
+                _wearBrush.HorizontalAlignmentRatio = 0f;
+                _wearBrush.VerticalAlignmentRatio = 0f;
+                _wearBrush.Stretch = CompositionStretch.Fill;
+                _wearBrush.TransformMatrix = Matrix3x2.Identity;
+
+                var size = new Size(
+                    Math.Max(1, Math.Ceiling(width * scale)),
+                    Math.Max(1, Math.Ceiling(height * scale)));
+                if (_wearSurface.Size != size)
+                    _wearSurface.Resize(new Windows.Graphics.SizeInt32((int)size.Width, (int)size.Height));
+
+                using var drawing = CanvasComposition.CreateDrawingSession(_wearSurface);
+                drawing.Clear(Microsoft.UI.Colors.Transparent);
+                drawing.Transform = Matrix3x2.CreateScale((float)scale);
+                using var tile = InkWeatheringEffect.CreateTileBrush(_device, _texture, _offset);
+                drawing.FillRectangle(new Rect(0, 0, width, height), tile);
+            }
         }
         catch (Exception ex)
         {
@@ -207,14 +365,18 @@ internal sealed class InkWeatheringRenderer : IDisposable
         }
         catch { }
 
+        try { _nativeVisual.Opacity = 1f; } catch { }
+        try { _editorSurface.SourceVisual = null; } catch { }
         try { ElementCompositionPreview.SetElementChildVisual(_host, null); } catch { }
         try { _output.Dispose(); } catch { }
-        try { _effect.Dispose(); } catch { }
+        try { _edgeFadeMask.Dispose(); } catch { }
+        try { _effect?.Dispose(); _effect = null; } catch { }
         try { _editorBrush.Dispose(); } catch { }
         try { _editorSurface.Dispose(); } catch { }
+        try { _editorSizeAnimation.Dispose(); } catch { }
         try { _wearBrush.Dispose(); } catch { }
         try { _wearSurface.Dispose(); } catch { }
-        try { _texture?.Dispose(); _texture = null; } catch { }
+        try { _renderedTextureRef = null; _texture?.Dispose(); _texture = null; } catch { }
         try { _graphics.Dispose(); } catch { }
     }
 }

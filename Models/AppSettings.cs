@@ -19,6 +19,7 @@ namespace Journal.Models
 
         // 2. 拟物手感与触觉微动效
         public bool IsHapticVibrationEnabled { get; set; } = true;
+        public bool IsScrollEdgeFadeEnabled { get; set; } = true;
 
         // 3. 排版与字体
         public string FontFamily { get; set; } = "Segoe UI Variable Text";
@@ -95,6 +96,7 @@ namespace Journal.Models
                 SaveSoundTheme = this.SaveSoundTheme,
                 SoundVolume = this.SoundVolume,
                 IsHapticVibrationEnabled = this.IsHapticVibrationEnabled,
+                IsScrollEdgeFadeEnabled = this.IsScrollEdgeFadeEnabled,
                 FontFamily = this.FontFamily,
                 UiFontFamily = this.UiFontFamily,
                 FontSize = this.FontSize,

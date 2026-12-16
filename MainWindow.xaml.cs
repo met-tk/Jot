@@ -5,6 +5,7 @@ using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Journal.Models;
@@ -165,7 +166,7 @@ namespace Journal
 
             try
             {
-                Views.ShellPage.Current?.CurrentEditorPage?.DisposeResources();
+                Views.ShellPage.Current?.CachedEditorPage?.DisposeResources();
                 _paperAgingController?.Dispose();
 
                 SoundEffectService.Instance.Dispose();
@@ -225,43 +226,37 @@ namespace Journal
 
                 try
                 {
-                    if (this.Content?.XamlRoot == null)
-                    {
-                        _isCloseConfirmed = true;
-                        this.Close();
-                        return;
-                    }
-
-                    var editor = Views.ShellPage.Current?.CurrentEditorPage;
-                    bool hasUnsaved = editor?.ViewModel.HasUnsavedChanges ?? false;
+                    // 即使已切到其他页面，也要等缓存编辑器的离页保存结束。
+                    await DiaryIndexService.Instance.WaitForPendingSaveAsync();
+                    var editor = Views.ShellPage.Current?.CachedEditorPage;
 
                     // 所有内容均已保存：退出不会丢失任何数据，直接提交窗口状态并关闭，不弹确认框
-                    if (!hasUnsaved)
+                    if (editor == null || !editor.ViewModel.HasUnsavedChanges)
                     {
                         await CommitAndCloseAsync();
                         return;
                     }
+                    if (this.Content?.XamlRoot == null) return;
 
-                    var dialog = new ContentDialog
-                    {
-                        XamlRoot = this.Content.XamlRoot,
-                        Title = "退出 Jot 确认",
-                        Content = "检测到当前有正在编辑或尚未保存的记录。是否保存记录后退出？",
-                        PrimaryButtonText = "保存并退出",
-                        SecondaryButtonText = "不保存退出",
-                        CloseButtonText = "继续停留在软件",
-                        DefaultButton = ContentDialogButton.Primary
-                    };
-                    AmbianceThemeEngine.ApplyToContentDialog(dialog);
-
-                    var result = await dialog.ShowAsync();
+                    var result = await ShowExitDialogAsync("有未保存的日记", "退出前保存当前修改吗？", offerSave: true);
                     if (result == ContentDialogResult.Primary || result == ContentDialogResult.Secondary)
                     {
-                        if (result == ContentDialogResult.Primary && editor != null)
+                        if (result == ContentDialogResult.Primary)
                         {
                             await editor.FlushAndSaveCurrentAsync();
+                            if (editor.ViewModel.LastSaveFailed)
+                            {
+                                string? path = editor.ViewModel.LastEmergencyDraftPath;
+                                string message = string.IsNullOrEmpty(path)
+                                    ? "日记和应急草稿均未写入。仍要退出吗？"
+                                    : $"日记未能保存。应急草稿已写入 {path}\n\n仍要退出吗？";
+                                if (await ShowExitDialogAsync("保存失败", message, offerSave: false) != ContentDialogResult.Secondary)
+                                    return;
+                                editor.ViewModel.DiscardUnsavedChanges();
+                            }
+                            else if (editor.ViewModel.HasUnsavedChanges) return;
                         }
-                        else if (result == ContentDialogResult.Secondary && editor != null)
+                        else
                         {
                             // 用户明确选择“不保存退出”：放弃未保存变更标志，防止后续 Unloaded 事件误将废弃草稿写入磁盘
                             editor.ViewModel.DiscardUnsavedChanges();
@@ -273,13 +268,64 @@ namespace Journal
                 catch (Exception ex)
                 {
                     System.Diagnostics.Debug.WriteLine($"[MainWindow.Closing] Exception in closing handler: {ex.Message}");
-                    await CommitAndCloseAsync();
                 }
                 finally
                 {
                     _isClosingDialogShowing = false;
                 }
             };
+        }
+
+        /// <summary>
+        /// 保存失败后只允许显式确认退出，默认焦点留在返回按钮。
+        /// </summary>
+        private async Task<ContentDialogResult> ShowExitDialogAsync(string title, string message, bool offerSave)
+        {
+            if (Content?.XamlRoot == null) return ContentDialogResult.None;
+            var actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Spacing = 8
+            };
+            var dialog = new ContentDialog
+            {
+                XamlRoot = this.Content.XamlRoot,
+                Title = title,
+                Content = new StackPanel
+                {
+                    Spacing = 20,
+                    Children =
+                    {
+                        new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
+                        actions
+                    }
+                }
+            };
+            var result = ContentDialogResult.None;
+            Button AddAction(string glyph, string name, ContentDialogResult choice)
+            {
+                var icon = new FontIcon { Glyph = glyph, FontSize = 16 };
+                if (choice == ContentDialogResult.Secondary)
+                    icon.Foreground = new SolidColorBrush(Color.FromArgb(255, 215, 55, 65));
+                var button = new Button { Content = icon, UseSystemFocusVisuals = true };
+                AutomationProperties.SetName(button, name);
+                ToolTipService.SetToolTip(button, name);
+                button.Click += (_, _) => { result = choice; dialog.Hide(); };
+                actions.Children.Add(button);
+                return button;
+            }
+            var initial = AddAction("\uE72B", "返回编辑", ContentDialogResult.None);
+            AddAction("\uE8BB", offerSave ? "不保存退出" : "仍然退出", ContentDialogResult.Secondary);
+            if (offerSave)
+            {
+                initial = AddAction("\uE74E", "保存并退出", ContentDialogResult.Primary);
+                initial.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            }
+            dialog.Opened += (_, _) => initial.Focus(FocusState.Keyboard);
+            AmbianceThemeEngine.ApplyToContentDialog(dialog);
+            await dialog.ShowAsync();
+            return result;
         }
 
         private async Task CommitAndCloseAsync()
@@ -290,6 +336,8 @@ namespace Journal
                 await AppSettingsService.Instance.SaveAsync();
             }
             catch { }
+            // 保存设置期间编辑器仍可接收输入。
+            if (Views.ShellPage.Current?.CachedEditorPage?.ViewModel.HasUnsavedChanges == true) return;
             _isCloseConfirmed = true;
             this.Close();
         }

@@ -7,9 +7,7 @@ using System.Threading;
 namespace Journal.Services
 {
     /// <summary>
-    /// 超低延迟、零 GC 拟物物理音效服务：
-    /// 基于 WinMM PlaySound 与内存预调音 PCM 缓冲区，达成单次微秒级极速响应；
-    /// 支持双轨并发混音（普通击键与换行铜铃余音互不打断）。
+    /// 预加载音效，在独立的 WinMM 输出通道上并发播放击键与保存铃声。
     /// </summary>
     public sealed class SoundEffectService : ISoundEffectService, IDisposable
     {
@@ -23,7 +21,7 @@ namespace Journal.Services
         private const uint SND_NODEFAULT = 0x0002;
         private const uint SND_MEMORY = 0x0004;
 
-        // WaveOut API P/Invoke (用于回车长铃与手动保存音效二级音频轨道，实现双轨硬件混音)
+        // 每个 waveOut 句柄只提交一个缓冲区，避免连续按键在同一设备队列中等待。
         [DllImport("winmm.dll")]
         private static extern int waveOutOpen(out IntPtr hWaveOut, uint uDeviceID, ref WAVEFORMATEX lpFormat, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
 
@@ -42,9 +40,9 @@ namespace Journal.Services
         [DllImport("winmm.dll")]
         private static extern int waveOutClose(IntPtr hWaveOut);
 
-        private const uint WHDR_DONE = 0x00000001;
+        private const int WHDR_INQUEUE = 0x00000010;
 
-        [StructLayout(LayoutKind.Sequential)]
+        [StructLayout(LayoutKind.Sequential, Pack = 2)]
         private struct WAVEFORMATEX
         {
             public ushort wFormatTag;
@@ -69,100 +67,69 @@ namespace Journal.Services
             public IntPtr reserved;
         }
 
-        /// <summary>
-        /// WaveOut 异步音频缓冲区上下文：
-        /// 严格保证非托管 WAVEHDR 结构体与固定 PCM 数组句柄（GCHandle）的成对完整生命周期管理
-        /// </summary>
-        private sealed class WaveOutBufferContext : IDisposable
+        private const int WavHeaderSize = 44;
+        private const int MaxKeyVoices = 6;
+
+        // 由服务的 _lock 串行访问。设备持有 PCM 的独立副本，切换主题或音量不会改写在播数据。
+        private sealed class WaveOutVoice : IDisposable
         {
-            private readonly IntPtr _hWaveOut;
-            private IntPtr _pHeader;
-            private GCHandle _pinnedData;
-            private bool _isPrepared;
-            private bool _isDisposed;
-            private readonly object _stateLock = new();
+            private static readonly int HeaderSize = Marshal.SizeOf<WAVEHDR>();
+            private static readonly int FlagsOffset = (int)Marshal.OffsetOf<WAVEHDR>(nameof(WAVEHDR.dwFlags));
+            private static readonly int LengthOffset = (int)Marshal.OffsetOf<WAVEHDR>(nameof(WAVEHDR.dwBufferLength));
+            private readonly IntPtr _device;
+            private IntPtr _buffer;
+            private int _capacity;
 
-            public WaveOutBufferContext(IntPtr hWaveOut, byte[] pcmData)
+            public WaveOutVoice(IntPtr device) => _device = device;
+
+            public bool IsBusy => _buffer != IntPtr.Zero &&
+                (Marshal.ReadInt32(_buffer, FlagsOffset) & WHDR_INQUEUE) != 0;
+
+            public bool TryPlay(byte[] wav)
             {
-                _hWaveOut = hWaveOut;
-                _pinnedData = GCHandle.Alloc(pcmData, GCHandleType.Pinned);
+                // 声道被重用时先收回正在播放的缓冲区，避免在尾音之后排队。
+                if (IsBusy && waveOutReset(_device) != 0) return false;
 
-                var hdr = new WAVEHDR
+                int length = wav.Length - WavHeaderSize;
+                if (length > _capacity)
                 {
-                    lpData = _pinnedData.AddrOfPinnedObject(),
-                    dwBufferLength = (uint)pcmData.Length,
-                    dwFlags = 0
-                };
-
-                _pHeader = Marshal.AllocHGlobal(Marshal.SizeOf<WAVEHDR>());
-                Marshal.StructureToPtr(hdr, _pHeader, false);
-            }
-
-            public bool Play()
-            {
-                lock (_stateLock)
-                {
-                    if (_isDisposed || _pHeader == IntPtr.Zero || _hWaveOut == IntPtr.Zero)
-                        return false;
-
-                    uint hdrSize = (uint)Marshal.SizeOf<WAVEHDR>();
-                    int prepRes = waveOutPrepareHeader(_hWaveOut, _pHeader, hdrSize);
-                    if (prepRes != 0) return false;
-                    _isPrepared = true;
-
-                    int writeRes = waveOutWrite(_hWaveOut, _pHeader, hdrSize);
-                    if (writeRes != 0)
+                    if (!ReleaseBuffer()) return false;
+                    _buffer = Marshal.AllocHGlobal(checked(HeaderSize + length));
+                    var header = new WAVEHDR
                     {
-                        Unprepare();
+                        lpData = _buffer + HeaderSize,
+                        dwBufferLength = (uint)length
+                    };
+                    Marshal.StructureToPtr(header, _buffer, false);
+                    if (waveOutPrepareHeader(_device, _buffer, (uint)HeaderSize) != 0)
+                    {
+                        Marshal.FreeHGlobal(_buffer);
+                        _buffer = IntPtr.Zero;
                         return false;
                     }
-                    return true;
+                    _capacity = length;
                 }
+
+                Marshal.Copy(wav, WavHeaderSize, _buffer + HeaderSize, length);
+                Marshal.WriteInt32(_buffer, LengthOffset, length);
+                return waveOutWrite(_device, _buffer, (uint)HeaderSize) == 0;
             }
 
-            public bool IsDone()
+            private bool ReleaseBuffer()
             {
-                lock (_stateLock)
-                {
-                    if (_isDisposed || _pHeader == IntPtr.Zero) return true;
-                    var hdr = Marshal.PtrToStructure<WAVEHDR>(_pHeader);
-                    return (hdr.dwFlags & WHDR_DONE) != 0;
-                }
-            }
-
-            public void Unprepare()
-            {
-                lock (_stateLock)
-                {
-                    if (_isPrepared && _pHeader != IntPtr.Zero && _hWaveOut != IntPtr.Zero)
-                    {
-                        uint hdrSize = (uint)Marshal.SizeOf<WAVEHDR>();
-                        waveOutUnprepareHeader(_hWaveOut, _pHeader, hdrSize);
-                        _isPrepared = false;
-                    }
-                }
+                if (_buffer == IntPtr.Zero) return true;
+                if (waveOutUnprepareHeader(_device, _buffer, (uint)HeaderSize) != 0) return false;
+                Marshal.FreeHGlobal(_buffer);
+                _buffer = IntPtr.Zero;
+                _capacity = 0;
+                return true;
             }
 
             public void Dispose()
             {
-                lock (_stateLock)
-                {
-                    if (_isDisposed) return;
-                    _isDisposed = true;
-
-                    Unprepare();
-
-                    if (_pinnedData.IsAllocated)
-                    {
-                        _pinnedData.Free();
-                    }
-
-                    if (_pHeader != IntPtr.Zero)
-                    {
-                        Marshal.FreeHGlobal(_pHeader);
-                        _pHeader = IntPtr.Zero;
-                    }
-                }
+                if (IsBusy) waveOutReset(_device);
+                ReleaseBuffer();
+                waveOutClose(_device);
             }
         }
 
@@ -175,8 +142,9 @@ namespace Journal.Services
         private readonly Dictionary<string, byte[]> _scaledAudioCache = new(StringComparer.Ordinal);
         private readonly Random _random = new();
         private readonly object _lock = new();
-        private long _lastPlayTicks;
-        private long _lastEnterPlayTicks;
+        private readonly List<WaveOutVoice> _keyVoices = new(MaxKeyVoices);
+        private WaveOutVoice? _saveVoice;
+        private byte[]? _fallbackAudio;
         private long _lastSavePlayTicks;
         private bool _isDisposed;
 
@@ -185,13 +153,6 @@ namespace Journal.Services
         private readonly List<int> _specialShuffleBag = new(PcmAudioSynthesizer.SpecialVariantCount);
         private int _lastClickIndex = -1;
         private int _lastSpecialIndex = -1;
-
-        // 二级回车与保存长铃句柄及安全生命周期跟踪池
-        private IntPtr _hWaveOut = IntPtr.Zero;
-        private bool _isBellWaveOutActive;
-        private readonly List<WaveOutBufferContext> _activeBellBuffers = new();
-        private readonly object _waveOutLock = new();
-        private Timer? _bellCleanupTimer;
 
         public SoundEffectService()
         {
@@ -204,31 +165,30 @@ namespace Journal.Services
             LoadThemeTemplatesLocked(CurrentTheme, refreshScaled: false);
             LoadSaveTemplateLocked(CurrentSaveTheme, refreshScaled: false);
             RefreshScaledCacheLocked();
-            InitWaveOutSecondaryTrack();
+            InitializeVoices();
         }
 
-        private void InitWaveOutSecondaryTrack()
+        private void InitializeVoices()
         {
-            try
+            var format = new WAVEFORMATEX
             {
-                var format = new WAVEFORMATEX
-                {
-                    wFormatTag = 1, // PCM
-                    nChannels = (ushort)PcmAudioSynthesizer.Channels,
-                    nSamplesPerSec = (uint)PcmAudioSynthesizer.SampleRate,
-                    nAvgBytesPerSec = (uint)(PcmAudioSynthesizer.SampleRate * PcmAudioSynthesizer.Channels * PcmAudioSynthesizer.BitsPerSample / 8),
-                    nBlockAlign = (ushort)(PcmAudioSynthesizer.Channels * PcmAudioSynthesizer.BitsPerSample / 8),
-                    wBitsPerSample = (ushort)PcmAudioSynthesizer.BitsPerSample,
-                    cbSize = 0
-                };
+                wFormatTag = 1,
+                nChannels = (ushort)PcmAudioSynthesizer.Channels,
+                nSamplesPerSec = PcmAudioSynthesizer.SampleRate,
+                nAvgBytesPerSec = PcmAudioSynthesizer.SampleRate * PcmAudioSynthesizer.Channels * PcmAudioSynthesizer.BitsPerSample / 8,
+                nBlockAlign = PcmAudioSynthesizer.Channels * PcmAudioSynthesizer.BitsPerSample / 8,
+                wBitsPerSample = (ushort)PcmAudioSynthesizer.BitsPerSample
+            };
 
-                const uint WAVE_MAPPER = unchecked((uint)-1);
-                int res = waveOutOpen(out _hWaveOut, WAVE_MAPPER, ref format, IntPtr.Zero, IntPtr.Zero, 0);
-                _isBellWaveOutActive = (res == 0 && _hWaveOut != IntPtr.Zero);
-            }
-            catch
+            for (int i = 0; i <= MaxKeyVoices; i++)
             {
-                _isBellWaveOutActive = false;
+                const uint WAVE_MAPPER = uint.MaxValue;
+                if (waveOutOpen(out var device, WAVE_MAPPER, ref format, IntPtr.Zero, IntPtr.Zero, 0) != 0)
+                    break;
+
+                var voice = new WaveOutVoice(device);
+                if (i == MaxKeyVoices) _saveVoice = voice;
+                else _keyVoices.Add(voice);
             }
         }
 
@@ -274,12 +234,6 @@ namespace Journal.Services
         {
             if (_isDisposed || !IsEnabled || Volume <= 0.001) return;
 
-            // 20ms 连击与长按按键防爆破节流保护
-            long now = DateTime.UtcNow.Ticks;
-            if (now - Interlocked.Read(ref _lastPlayTicks) < 200_000) return;
-            Interlocked.Exchange(ref _lastPlayTicks, now);
-
-            byte[]? pcmBytes;
             lock (_lock)
             {
                 string key;
@@ -294,54 +248,18 @@ namespace Journal.Services
                     key = $"click_{cIdx}";
                 }
 
-                if (!_scaledAudioCache.TryGetValue(key, out pcmBytes))
-                {
-                    _scaledAudioCache.TryGetValue(isSpecialKey ? "special" : "click_0", out pcmBytes);
-                }
-            }
-
-            if (pcmBytes != null && pcmBytes.Length > 44)
-            {
-                PlaySound(pcmBytes, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                if (!_scaledAudioCache.ContainsKey(key))
+                    key = isSpecialKey ? "special" : "click_0";
+                PlayCachedLocked(key);
             }
         }
 
-        /// <summary>
-        /// 回收已播放完成的 WaveOut 缓冲区，释放非托管 WAVEHDR 与固定句柄
-        /// </summary>
-        private void CleanupCompletedBellBuffersLocked(bool forceAll = false)
-        {
-            for (int i = _activeBellBuffers.Count - 1; i >= 0; i--)
-            {
-                var ctx = _activeBellBuffers[i];
-                if (forceAll || ctx.IsDone())
-                {
-                    ctx.Dispose();
-                    _activeBellBuffers.RemoveAt(i);
-                }
-            }
-        }
-
-        /// <summary>
-        /// 播放回车换行专属音效（支持独立第二轨道并发，余音不被后续快速敲击截断）
-        /// </summary>
         public void PlayEnterKey()
         {
-            if (_isDisposed || !IsEnabled || Volume <= 0.001) return;
-
-            long now = DateTime.UtcNow.Ticks;
-            if (now - Interlocked.Read(ref _lastEnterPlayTicks) < 350_000) return;
-            Interlocked.Exchange(ref _lastEnterPlayTicks, now);
-            Interlocked.Exchange(ref _lastPlayTicks, now);
-
-            byte[]? enterBytes;
             lock (_lock)
             {
-                _scaledAudioCache.TryGetValue("enter", out enterBytes);
+                PlayCachedLocked("enter");
             }
-
-            if (enterBytes == null || enterBytes.Length <= 44) return;
-            PlayOnSecondaryWaveOutTrack(enterBytes, cleanupDelayMs: 650);
         }
 
         /// <summary>
@@ -360,99 +278,36 @@ namespace Journal.Services
             if (now - Interlocked.Read(ref _lastSavePlayTicks) < 800_000) return;
             Interlocked.Exchange(ref _lastSavePlayTicks, now);
 
-            byte[]? saveBytes;
             lock (_lock)
             {
-                _scaledAudioCache.TryGetValue("save", out saveBytes);
-            }
-
-            if (saveBytes == null || saveBytes.Length <= 44) return;
-            PlayOnSecondaryWaveOutTrack(saveBytes, cleanupDelayMs: 5200);
-        }
-
-        private void PlayOnSecondaryWaveOutTrack(byte[] wavBytes, int cleanupDelayMs)
-        {
-            if (_isBellWaveOutActive && _hWaveOut != IntPtr.Zero && wavBytes.Length > 44)
-            {
-                try
-                {
-                    byte[] pcmPayload = new byte[wavBytes.Length - 44];
-                    Buffer.BlockCopy(wavBytes, 44, pcmPayload, 0, pcmPayload.Length);
-
-                    int dynamicDelayMs = Math.Max(cleanupDelayMs, (int)Math.Ceiling(pcmPayload.Length / 88.2) + 350);
-
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        try
-                        {
-                            lock (_waveOutLock)
-                            {
-                                if (_isDisposed || !_isBellWaveOutActive || _hWaveOut == IntPtr.Zero)
-                                {
-                                    if (!_isDisposed)
-                                    {
-                                        PlaySound(wavBytes, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-                                    }
-                                    return;
-                                }
-
-                                CleanupCompletedBellBuffersLocked();
-
-                                if (_activeBellBuffers.Count > 0)
-                                {
-                                    waveOutReset(_hWaveOut);
-                                    CleanupCompletedBellBuffersLocked(forceAll: true);
-                                }
-
-                                var ctx = new WaveOutBufferContext(_hWaveOut, pcmPayload);
-                                if (ctx.Play())
-                                {
-                                    _activeBellBuffers.Add(ctx);
-                                    if (_bellCleanupTimer == null)
-                                    {
-                                        _bellCleanupTimer = new Timer(OnBellCleanupTimerCallback, null, dynamicDelayMs, Timeout.Infinite);
-                                    }
-                                    else
-                                    {
-                                        _bellCleanupTimer.Change(dynamicDelayMs, Timeout.Infinite);
-                                    }
-                                }
-                                else
-                                {
-                                    ctx.Dispose();
-                                    PlaySound(wavBytes, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-                                }
-                            }
-                        }
-                        catch
-                        {
-                            if (!_isDisposed)
-                            {
-                                PlaySound(wavBytes, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-                            }
-                        }
-                    });
-                    return;
-                }
-                catch
-                {
-                    // 异常降级
-                }
-            }
-
-            if (!_isDisposed)
-            {
-                PlaySound(wavBytes, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                PlayCachedLocked("save");
             }
         }
 
-        private void OnBellCleanupTimerCallback(object? state)
+        private void PlayCachedLocked(string key)
         {
-            lock (_waveOutLock)
-            {
-                if (_isDisposed) return;
-                CleanupCompletedBellBuffersLocked();
-            }
+            if (_isDisposed || !IsEnabled || Volume <= 0.001 ||
+                !_scaledAudioCache.TryGetValue(key, out var wav) || wav.Length <= WavHeaderSize)
+                return;
+
+            var voice = key == "save" ? _saveVoice : TakeKeyVoiceLocked();
+            if (voice?.TryPlay(wav) == true) return;
+
+            // 设备不可用时沿用 PlaySound。缩放缓存分配于固定对象堆，异步期间保留强引用。
+            if (PlaySound(wav, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT))
+                _fallbackAudio = wav;
+        }
+
+        private WaveOutVoice? TakeKeyVoiceLocked()
+        {
+            if (_keyVoices.Count == 0) return null;
+            // 按上次使用顺序排列。优先复用空闲声道，全部占用时只截断最早的余音。
+            int index = _keyVoices.FindIndex(static voice => !voice.IsBusy);
+            if (index < 0) index = 0;
+            var voice = _keyVoices[index];
+            _keyVoices.RemoveAt(index);
+            _keyVoices.Add(voice);
+            return voice;
         }
 
         public void SetTheme(string theme)
@@ -614,6 +469,7 @@ namespace Journal.Services
         private void UpdateSingleScaledBufferLocked(string key, byte[] rawBytes, double gain)
         {
             _scaledAudioCache.TryGetValue(key, out byte[]? existingBuffer);
+            if (ReferenceEquals(existingBuffer, _fallbackAudio)) existingBuffer = null;
             PcmAudioSynthesizer.ApplyVolumeInto(rawBytes, gain, ref existingBuffer);
             if (existingBuffer != null)
             {
@@ -632,21 +488,18 @@ namespace Journal.Services
 
         public void Dispose()
         {
-            lock (_waveOutLock)
+            lock (_lock)
             {
                 if (_isDisposed) return;
                 _isDisposed = true;
-                _isBellWaveOutActive = false;
-
-                _bellCleanupTimer?.Dispose();
-                _bellCleanupTimer = null;
-
-                if (_hWaveOut != IntPtr.Zero)
+                foreach (var voice in _keyVoices) voice.Dispose();
+                _keyVoices.Clear();
+                _saveVoice?.Dispose();
+                _saveVoice = null;
+                if (_fallbackAudio != null)
                 {
-                    waveOutReset(_hWaveOut);
-                    CleanupCompletedBellBuffersLocked(forceAll: true);
-                    waveOutClose(_hWaveOut);
-                    _hWaveOut = IntPtr.Zero;
+                    PlaySound(null, IntPtr.Zero, 0);
+                    _fallbackAudio = null;
                 }
             }
         }

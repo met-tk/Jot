@@ -47,7 +47,7 @@ namespace Journal.Services
             }
             else
             {
-                string baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JournalData");
+                string baseDir = JournalPaths.DataDirectory;
                 if (!Directory.Exists(baseDir))
                 {
                     Directory.CreateDirectory(baseDir);

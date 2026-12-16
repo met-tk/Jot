@@ -23,16 +23,21 @@ namespace Journal.Views
         public EditorViewModel ViewModel { get; } = new();
 
         private readonly PlatenHapticController _platenHaptics;
+        private readonly EditorKeyboardInput _keyboardInput;
         private readonly EditorUndoRedoManager _undoManager = new();
 
         // 字迹遮罩直接采样 RichEditBox 的实际像素，避免第二套文字排版。
         private InkWeatheringRenderer? _inkRenderer;
         private string? _currentInkTexturePath;
         private ScrollViewer? _editorInnerScrollViewer;
+        private SmoothScrollController? _smoothScrollController;
         private double _lastInkAgingIntensity = -1.0;
         private Windows.UI.Color? _lastAppliedInkColor;
         private int _inkUpdateVersion;
         private int _dateLoadVersion;
+        private int _lastCaretFollowPosition = -1;
+        private double _currentEstimatedLineHeight = 22.0;
+        private bool _isPointerDownInEditor;
         private readonly SolidColorBrush? _nativeSelectionHighlightColor;
         private readonly SolidColorBrush? _nativeSelectionHighlightColorWhenNotFocused;
         private readonly SolidColorBrush _editorInkBrush;
@@ -44,9 +49,6 @@ namespace Journal.Views
         private bool _isUpdatingModelFromEditor;
         private bool _isPerformingUndoRedo;
         private bool _isComposing;
-        private bool _wasComposingAtKeyDownStart;
-        private long _lastKeyDownSoundTicks;
-        private long _lastCompositionSoundTicks;
 
         // 页内查找状态
         private readonly List<int> _findMatchPositions = new();
@@ -66,21 +68,31 @@ namespace Journal.Views
 
             // 1. 初始化字纸微震动控制器与字迹风化渲染器
             _platenHaptics = new PlatenHapticController(EditorPaperContainer);
+            _keyboardInput = new EditorKeyboardInput(PlayKeyFeedback);
             InitializeInkWeatheringVisual();
 
             // 2. 挂载编辑器底层键盘事件与内容同步
             this.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPagePreviewKeyDown), true);
             ContentEditorBox.TextChanged += ContentEditorBox_TextChanged;
             ContentEditorBox.SelectionChanged += ContentEditorBox_SelectionChanged;
-            ContentEditorBox.Loaded += (s, e) => AttachEditorScrollViewer();
+            ContentEditorBox.Loaded += (s, e) =>
+            {
+                AttachEditorScrollViewer();
+                UpdateKeyboardInput();
+            };
+            ContentEditorBox.GotFocus += (s, e) => UpdateKeyboardInput();
+            ContentEditorBox.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => _isPointerDownInEditor = true), true);
+            ContentEditorBox.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => _isPointerDownInEditor = false), true);
+            ContentEditorBox.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => _isPointerDownInEditor = false), true);
             ContentEditorBox.LostFocus += (s, e) =>
             {
+                _keyboardInput.Stop();
+                _isPointerDownInEditor = false;
                 _isComposing = false;
-                _wasComposingAtKeyDownStart = false;
                 _undoManager.BreakCoalescing();
             };
 
-            // 挂载 IME 中文拼音输入法组合事件，按词组建立独立撤回步，并在非键盘选词（如鼠标点击候选词）时补发击键音
+            // 输入法提交仅负责按词组撤销与内容同步，选词键已经在按下时反馈。
             ContentEditorBox.TextCompositionStarted += (s, e) =>
             {
                 _isComposing = true;
@@ -88,23 +100,17 @@ namespace Journal.Views
             ContentEditorBox.TextCompositionEnded += (s, e) =>
             {
                 _isComposing = false;
-                _wasComposingAtKeyDownStart = false;
                 string cleanText = GetCleanEditorText();
                 RecordUserEditForUndo(cleanText, forceNewStep: true);
-
-                long now = DateTime.UtcNow.Ticks;
-                if (now - _lastKeyDownSoundTicks > 800_000)
-                {
-                    _lastCompositionSoundTicks = now;
-                    _platenHaptics.PlayRecoil(isEnter: false);
-                    SoundEffectService.Instance.PlayKeyClick(false);
-                }
-
                 SyncViewModelContent(cleanText);
+                TryScheduleCaretBreathingRoom(fromTextEdit: true);
             };
 
-            // 使用 AddHandler (handledEventsToo: true) 拦截原生控件吃掉的 Enter 与 Space 等击键
-            ContentEditorBox.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnEditorKeyDown), true);
+            // 注册原始输入失败时仍可使用控件事件，两条播放路径互斥。
+            ContentEditorBox.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, e) =>
+            {
+                if (!_keyboardInput.IsActive) PlayKeyFeedback(e.OriginalKey);
+            }), true);
 
             // 3. 插入时间戳请求
             ViewModel.RequestInsertText += (textToInsert) =>
@@ -112,6 +118,7 @@ namespace Journal.Views
                 _undoManager.BreakCoalescing();
                 ContentEditorBox.Document.Selection.TypeText(textToInsert);
                 ContentEditorBox.Focus(FocusState.Programmatic);
+                TryScheduleCaretBreathingRoom(fromTextEdit: true);
             };
 
             // 4. 监听视图模型状态
@@ -132,8 +139,10 @@ namespace Journal.Views
                         UpdateInkWeatheringVisual();
                     }
                 }
-                else if (e.PropertyName == nameof(ViewModel.IsLoading) && !ViewModel.IsLoading)
+                else if (e.PropertyName == nameof(ViewModel.IsLoading))
                 {
+                    ContentEditorBox.IsReadOnly = ViewModel.IsLoading;
+                    if (ViewModel.IsLoading) return;
                     SetEditorText(ViewModel.DiaryContent);
                     AgingEngineService.Instance.SetCurrentViewingDate(ViewModel.CurrentDate);
                     UpdateInkWeatheringVisual();
@@ -150,7 +159,9 @@ namespace Journal.Views
                 this.ActualThemeChanged -= OnActualThemeChanged;
                 this.ActualThemeChanged += OnActualThemeChanged;
                 ApplyTypography(AppSettingsService.Instance.CurrentSettings);
+                _inkRenderer?.SetEdgeFadeEnabled(AppSettingsService.Instance.CurrentSettings.IsScrollEdgeFadeEnabled);
                 AttachEditorScrollViewer();
+                _smoothScrollController?.PublishMetrics();
                 UpdateInkWeatheringVisual(forceTextureReload: false);
 
                 if (!string.IsNullOrEmpty(ViewModel.DiaryContent))
@@ -165,6 +176,7 @@ namespace Journal.Views
 
             this.Unloaded += async (s, e) =>
             {
+                _keyboardInput.Stop();
                 try
                 {
                     _inkUpdateVersion++;
@@ -187,6 +199,7 @@ namespace Journal.Views
 
         public void DisposeResources()
         {
+            _keyboardInput.Stop();
             try
             {
                 ViewModel.DisposeAutoSaveTimer();
@@ -241,8 +254,8 @@ namespace Journal.Views
 
         public async Task FlushAndSaveCurrentAsync()
         {
-            string liveText = GetCleanEditorText();
-            SyncViewModelContent(liveText);
+            if (ContentEditorBox.IsLoaded)
+                SyncViewModelContent(GetCleanEditorText());
             await ViewModel.SaveCurrentAsync();
         }
 
@@ -254,7 +267,7 @@ namespace Journal.Views
             {
                 string liveText = GetCleanEditorText();
                 SyncViewModelContent(liveText);
-                await ViewModel.SaveCurrentAsync();
+                if (!await ViewModel.TrySaveBeforeLeaveAsync()) return;
             }
 
             if (version != _dateLoadVersion) return;
@@ -299,6 +312,8 @@ namespace Journal.Views
                 {
                     ApplyTypography(settings);
                 }
+                _inkRenderer?.SetEdgeFadeEnabled(settings.IsScrollEdgeFadeEnabled);
+                _smoothScrollController?.PublishMetrics();
                 UpdateInkWeatheringVisual(forceTextureReload: false);
             });
         }
@@ -326,6 +341,7 @@ namespace Journal.Views
 
                 double lineSpacingMultiplier = Math.Clamp(settings.LineSpacing, 1.2, 2.2);
                 double exactLineHeightPx = Math.Round(settings.FontSize * lineSpacingMultiplier * 1.35, 1);
+                _currentEstimatedLineHeight = exactLineHeightPx;
                 float exactLineHeightPt = (float)(exactLineHeightPx * 0.75);
 
                 ApplyDocumentLineSpacingOnly(exactLineHeightPt);
@@ -363,8 +379,6 @@ namespace Journal.Views
 
         private void OnPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
         {
-            _wasComposingAtKeyDownStart = _isComposing;
-
             bool isCtrl = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
                            & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
             bool isShift = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
@@ -421,60 +435,22 @@ namespace Journal.Views
             }
         }
 
-        private void OnEditorKeyDown(object sender, KeyRoutedEventArgs e)
+        private void UpdateKeyboardInput()
         {
-            var key = e.Key;
-            bool wasComposing = _wasComposingAtKeyDownStart || _isComposing;
-            _wasComposingAtKeyDownStart = false;
+            if (ContentEditorBox.IsLoaded && ContentEditorBox.FocusState != FocusState.Unfocused)
+                _keyboardInput.Start(MainWindow.GetActiveWindowHandle());
+        }
 
-            bool isCtrl = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
-                           & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
-            bool isAlt = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
-                          & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
-            if (isCtrl || isAlt)
-            {
-                return;
-            }
-
-            if (key is VirtualKey.Shift or VirtualKey.LeftShift or VirtualKey.RightShift
-                or VirtualKey.Control or VirtualKey.LeftControl or VirtualKey.RightControl
-                or VirtualKey.Menu or VirtualKey.LeftMenu or VirtualKey.RightMenu
-                or VirtualKey.CapitalLock or VirtualKey.NumberKeyLock or VirtualKey.Scroll
-                or VirtualKey.LeftWindows or VirtualKey.RightWindows or VirtualKey.Application
-                or VirtualKey.Escape or VirtualKey.Pause or VirtualKey.Snapshot or VirtualKey.Insert
-                or VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down
-                or VirtualKey.PageUp or VirtualKey.PageDown or VirtualKey.Home or VirtualKey.End
-                or (>= VirtualKey.F1 and <= VirtualKey.F12))
-            {
-                return;
-            }
-
-            long now = DateTime.UtcNow.Ticks;
-            if (now - _lastCompositionSoundTicks < 500_000)
-            {
-                return;
-            }
-
-            if (key == VirtualKey.Enter)
-            {
-                _lastKeyDownSoundTicks = now;
-                if (wasComposing)
-                {
-                    _platenHaptics.PlayRecoil(isEnter: false);
-                    SoundEffectService.Instance.PlayKeyClick(false);
-                }
-                else
-                {
-                    _platenHaptics.PlayRecoil(isEnter: true);
-                    SoundEffectService.Instance.PlayEnterKey();
-                }
-                return;
-            }
-
-            _lastKeyDownSoundTicks = now;
-            bool isSpecial = (key is VirtualKey.Space or VirtualKey.Back or VirtualKey.Delete or VirtualKey.Tab);
-            _platenHaptics.PlayRecoil(isEnter: false);
-            SoundEffectService.Instance.PlayKeyClick(isSpecial);
+        private void PlayKeyFeedback(VirtualKey key)
+        {
+            if (!ContentEditorBox.IsLoaded || ContentEditorBox.IsReadOnly ||
+                ContentEditorBox.FocusState == FocusState.Unfocused) return;
+            var sound = EditorKeyboardInput.GetSound(key, _isComposing);
+            if (sound == EditorKeySound.Enter)
+                SoundEffectService.Instance.PlayEnterKey();
+            else
+                SoundEffectService.Instance.PlayKeyClick(sound == EditorKeySound.Special);
+            _platenHaptics.PlayRecoil(sound == EditorKeySound.Enter);
         }
 
         private string GetCleanEditorText()
@@ -495,6 +471,10 @@ namespace Journal.Views
                 int selStart = Math.Max(0, ContentEditorBox.Document.Selection.StartPosition);
                 int selLen = Math.Abs(ContentEditorBox.Document.Selection.Length);
                 _undoManager.UpdateSelection(selStart, selLen);
+                if (selLen == 0 && !_isPointerDownInEditor)
+                {
+                    TryScheduleCaretBreathingRoom(fromTextEdit: false);
+                }
             }
         }
 
@@ -510,6 +490,7 @@ namespace Journal.Views
             if (!_isComposing)
             {
                 RecordUserEditForUndo(cleanText, forceNewStep: false);
+                TryScheduleCaretBreathingRoom(fromTextEdit: true);
             }
 
             SyncViewModelContent(cleanText);
@@ -585,12 +566,16 @@ namespace Journal.Views
                 int start = Math.Clamp(snapshot.SelectionStart, 0, maxPos);
                 int end = Math.Clamp(start + snapshot.SelectionLength, start, maxPos);
                 ContentEditorBox.Document.Selection.SetRange(start, end);
-                ContentEditorBox.Document.Selection.ScrollIntoView(PointOptions.None);
+                if (!TrySmoothScrollSelectionIntoView(goldenRatioY: 0.42))
+                {
+                    ContentEditorBox.Document.Selection.ScrollIntoView(PointOptions.None);
+                }
 
                 ContentEditorBox.Document.UndoLimit = 0;
                 ContentEditorBox.Document.UndoLimit = 100;
 
                 _undoManager.ConfirmAppliedSnapshot(actualText, start, end - start);
+                _lastCaretFollowPosition = start;
 
                 SyncViewModelContent(actualText);
                 ContentEditorBox.Focus(FocusState.Programmatic);
@@ -605,7 +590,6 @@ namespace Journal.Views
         {
             _isUpdatingEditorFromModel = true;
             _isComposing = false;
-            _wasComposingAtKeyDownStart = false;
             try
             {
                 string safeContent = content ?? string.Empty;
@@ -625,6 +609,8 @@ namespace Journal.Views
                 string actualText = GetCleanEditorText();
                 ViewModel.AlignLoadedContent(actualText);
                 _undoManager.ResetHistory(actualText);
+                _lastCaretFollowPosition = 0;
+                _smoothScrollController?.SyncExternalPosition();
             }
             finally
             {
@@ -640,6 +626,7 @@ namespace Journal.Views
                 double targetWidth = Math.Min(860, Math.Max(1, availableWidth - 48));
                 EditorPaperContainer.Width = targetWidth;
             }
+            _smoothScrollController?.PublishMetrics();
         }
 
         #endregion
@@ -805,13 +792,99 @@ namespace Journal.Views
             try
             {
                 ContentEditorBox.Document.Selection.SetRange(pos, pos + queryLength);
-                ContentEditorBox.Document.Selection.ScrollIntoView(PointOptions.None);
+                if (!TrySmoothScrollSelectionIntoView(goldenRatioY: 0.36))
+                {
+                    ContentEditorBox.Document.Selection.ScrollIntoView(PointOptions.None);
+                }
                 if (focusEditorSelection)
                 {
                     ContentEditorBox.Focus(FocusState.Programmatic);
                 }
             }
             catch { }
+        }
+
+        private bool TrySmoothScrollSelectionIntoView(double goldenRatioY)
+        {
+            if (_editorInnerScrollViewer == null || _smoothScrollController == null ||
+                ContentEditorBox.Document == null || ContentEditorBox.ActualHeight <= 1.0)
+            {
+                return false;
+            }
+
+            try
+            {
+                ContentEditorBox.Document.Selection.GetRect(
+                    PointOptions.ClientCoordinates | PointOptions.AllowOffClient,
+                    out Windows.Foundation.Rect rect,
+                    out _);
+
+                if (rect.Height <= 0 || double.IsNaN(rect.Y) || double.IsInfinity(rect.Y))
+                {
+                    return false;
+                }
+
+                var pad = ContentEditorBox.Padding;
+                double comfortTop = pad.Top + 44.0;
+                double comfortBottom = ContentEditorBox.ActualHeight - pad.Bottom - 64.0;
+                if (rect.Top >= comfortTop && rect.Bottom <= comfortBottom)
+                {
+                    return true;
+                }
+
+                double targetAnchorY = ContentEditorBox.ActualHeight * goldenRatioY;
+                double matchCenterY = rect.Y + rect.Height * 0.5;
+                double targetOffset = _editorInnerScrollViewer.VerticalOffset + (matchCenterY - targetAnchorY);
+                _smoothScrollController.SmoothScrollTo(targetOffset, animate: true);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void TryScheduleCaretBreathingRoom(bool fromTextEdit)
+        {
+            if (_isUpdatingEditorFromModel || _isPerformingUndoRedo || _isComposing ||
+                ViewModel.IsLoading || _isPointerDownInEditor ||
+                _smoothScrollController == null || ContentEditorBox.Document == null)
+            {
+                return;
+            }
+
+            int selStart = Math.Max(0, ContentEditorBox.Document.Selection.StartPosition);
+            int selLen = Math.Abs(ContentEditorBox.Document.Selection.Length);
+            if (selLen > 0) return;
+            if (!fromTextEdit && selStart == _lastCaretFollowPosition) return;
+            _lastCaretFollowPosition = selStart;
+
+            DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (_isUpdatingEditorFromModel || _isPerformingUndoRedo || _isComposing ||
+                    ViewModel.IsLoading || _isPointerDownInEditor ||
+                    _smoothScrollController == null || ContentEditorBox.Document == null ||
+                    ContentEditorBox.ActualHeight <= 1.0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    if (Math.Abs(ContentEditorBox.Document.Selection.Length) > 0) return;
+                    ContentEditorBox.Document.Selection.GetRect(
+                        PointOptions.ClientCoordinates | PointOptions.AllowOffClient,
+                        out Windows.Foundation.Rect caretRect,
+                        out _);
+                    _smoothScrollController.EnsureCaretBreathingRoom(
+                        caretRect,
+                        ContentEditorBox.ActualHeight,
+                        ContentEditorBox.Padding.Top,
+                        ContentEditorBox.Padding.Bottom,
+                        _currentEstimatedLineHeight);
+                }
+                catch { }
+            });
         }
 
         #endregion
@@ -855,20 +928,24 @@ namespace Journal.Views
         {
             ContentEditorBox.ApplyTemplate();
             var scrollViewer = FindDescendantScrollViewer(ContentEditorBox);
-            if (ReferenceEquals(_editorInnerScrollViewer, scrollViewer)) return;
+            if (ReferenceEquals(_editorInnerScrollViewer, scrollViewer) && _smoothScrollController != null) return;
             DetachEditorScrollViewer();
             _editorInnerScrollViewer = scrollViewer;
             if (scrollViewer != null)
             {
-                scrollViewer.ViewChanged += EditorInnerScrollViewer_ViewChanged;
+                _smoothScrollController = new SmoothScrollController(
+                    scrollViewer,
+                    EditorViewport,
+                    EditorScrollRail,
+                    OnEditorScrollMetricsUpdated);
                 UpdateInkTextureScrollOffset();
             }
         }
 
         private void DetachEditorScrollViewer()
         {
-            if (_editorInnerScrollViewer != null)
-                _editorInnerScrollViewer.ViewChanged -= EditorInnerScrollViewer_ViewChanged;
+            _smoothScrollController?.Dispose();
+            _smoothScrollController = null;
             _editorInnerScrollViewer = null;
         }
 
@@ -885,14 +962,29 @@ namespace Journal.Views
             return null;
         }
 
-        private void EditorInnerScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+        private void OnEditorScrollMetricsUpdated(double viewportHeight, double verticalOffset, double scrollableHeight)
         {
-            UpdateInkTextureScrollOffset();
+            _inkRenderer?.SetScrollOffset(verticalOffset);
+            double hostHeight = ContentEditorBox.ActualHeight > 0 ? ContentEditorBox.ActualHeight : viewportHeight;
+            var pad = ContentEditorBox.Padding;
+            _inkRenderer?.UpdateScrollFadeMetrics(hostHeight, verticalOffset, scrollableHeight, pad.Top, pad.Bottom);
         }
 
         private void UpdateInkTextureScrollOffset()
         {
-            _inkRenderer?.SetScrollOffset(_editorInnerScrollViewer?.VerticalOffset ?? 0.0);
+            if (_smoothScrollController != null)
+            {
+                _smoothScrollController.PublishMetrics();
+                return;
+            }
+
+            if (_editorInnerScrollViewer != null)
+            {
+                OnEditorScrollMetricsUpdated(
+                    _editorInnerScrollViewer.ViewportHeight > 0 ? _editorInnerScrollViewer.ViewportHeight : ContentEditorBox.ActualHeight,
+                    _editorInnerScrollViewer.VerticalOffset,
+                    _editorInnerScrollViewer.ScrollableHeight);
+            }
         }
 
         private bool IsDarkModeEffective()

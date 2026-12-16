@@ -23,6 +23,9 @@ namespace Journal.Views
         public DiaryListViewModel ViewModel { get; } = new();
         private DateTime? _selectedAuxDate;
         private readonly AuxiliaryCalendarStyler _auxCalendarStyler = new();
+        private SmoothScrollController? _timelineSmoothScroll;
+        private SmoothScrollController? _readingSmoothScroll;
+        private ScrollViewerEdgeFadeHost? _readingEdgeFadeHost;
 
         public DiaryListPage()
         {
@@ -37,6 +40,9 @@ namespace Journal.Views
                 ViewModel.PropertyChanged += OnViewModelPropertyChanged;
                 AmbianceThemeEngine.AmbiancePaletteChanged -= OnAmbiancePaletteChanged;
                 AmbianceThemeEngine.AmbiancePaletteChanged += OnAmbiancePaletteChanged;
+                AppSettingsService.Instance.SettingsChanged -= OnSettingsChanged;
+                AppSettingsService.Instance.SettingsChanged += OnSettingsChanged;
+                AttachReadingSmoothScroll();
                 ViewModel.Subscribe();
                 await ViewModel.LoadDataAsync();
                 RefreshAuxiliaryCalendar();
@@ -47,6 +53,8 @@ namespace Journal.Views
                 this.SizeChanged -= Page_SizeChanged;
                 ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
                 AmbianceThemeEngine.AmbiancePaletteChanged -= OnAmbiancePaletteChanged;
+                AppSettingsService.Instance.SettingsChanged -= OnSettingsChanged;
+                DetachReadingSmoothScroll();
                 _highlightCts?.Cancel();
                 _highlightCts?.Dispose();
                 _highlightCts = null;
@@ -56,17 +64,61 @@ namespace Journal.Views
             };
         }
 
+        private void AttachReadingSmoothScroll()
+        {
+            if (TimelineScrollViewer != null)
+            {
+                _timelineSmoothScroll ??= new SmoothScrollController(TimelineScrollViewer);
+            }
+            if (ReadingScrollViewer == null || ReadingEdgeFadeHost == null) return;
+            bool fadeEnabled = AppSettingsService.Instance.CurrentSettings.IsScrollEdgeFadeEnabled;
+            _readingEdgeFadeHost ??= new ScrollViewerEdgeFadeHost(ReadingScrollViewer, ReadingEdgeFadeHost, fadeEnabled);
+            _readingEdgeFadeHost.SetEnabled(fadeEnabled);
+            _readingSmoothScroll ??= new SmoothScrollController(
+                ReadingScrollViewer,
+                ReadingViewportGrid,
+                ReadingScrollRail,
+                (_, _, _) => _readingEdgeFadeHost?.UpdateMetrics());
+            _readingSmoothScroll.PublishMetrics();
+        }
+
+        private void DetachReadingSmoothScroll()
+        {
+            _timelineSmoothScroll?.Dispose();
+            _timelineSmoothScroll = null;
+            _readingSmoothScroll?.Dispose();
+            _readingSmoothScroll = null;
+            _readingEdgeFadeHost?.Dispose();
+            _readingEdgeFadeHost = null;
+        }
+
+        private void OnSettingsChanged(object? sender, AppSettings settings)
+        {
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                _readingEdgeFadeHost?.SetEnabled(settings.IsScrollEdgeFadeEnabled);
+                _readingSmoothScroll?.PublishMetrics();
+            });
+        }
+
         private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
             if (e.PropertyName == nameof(ViewModel.SearchKeyword) ||
                 e.PropertyName == nameof(ViewModel.ReadingDiaryContent) ||
-                e.PropertyName == nameof(ViewModel.ReadingDiaryTitle))
+                e.PropertyName == nameof(ViewModel.ReadingDiaryTitle) ||
+                e.PropertyName == nameof(ViewModel.IsReadingDay))
             {
-                DispatcherQueue?.TryEnqueue(() =>
+                DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                 {
                     if (ViewModel.IsReadingDay)
                     {
+                        if (e.PropertyName == nameof(ViewModel.ReadingDiaryContent) ||
+                            e.PropertyName == nameof(ViewModel.IsReadingDay))
+                        {
+                            _readingSmoothScroll?.SmoothScrollTo(0, animate: false);
+                        }
                         ApplyReadingSearchHighlight();
+                        _readingSmoothScroll?.PublishMetrics();
                     }
                 });
             }

@@ -98,6 +98,9 @@ namespace Journal.ViewModels
         private bool _isHapticVibrationEnabled;
 
         [ObservableProperty]
+        private bool _isScrollEdgeFadeEnabled = true;
+
+        [ObservableProperty]
         private string _selectedFontFamily = "Segoe UI Variable Text";
 
         [ObservableProperty]
@@ -124,7 +127,7 @@ namespace Journal.ViewModels
         // 版本号取自 csproj 的 <Version>（随构建自动同步），避免硬编码后各版本间漂移
         [ObservableProperty]
         private string _appVersionText =
-            $"Jot v{System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.6.0"}";
+            $"Jot v{System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.7.1"}";
 
         // 岁月沉淀拟物渲染系统配置项
         [ObservableProperty]
@@ -227,6 +230,7 @@ namespace Journal.ViewModels
                 SoundVolumePercent = Math.Round(s.SoundVolume * 100.0, 0);
 
                 IsHapticVibrationEnabled = s.IsHapticVibrationEnabled;
+                IsScrollEdgeFadeEnabled = s.IsScrollEdgeFadeEnabled;
 
                 SelectedFontFamily = s.FontFamily;
                 SelectedUiFontFamily = string.IsNullOrWhiteSpace(s.UiFontFamily) ? "Segoe UI Variable Text" : s.UiFontFamily;
@@ -333,6 +337,20 @@ namespace Journal.ViewModels
             try
             {
                 _settingsService.Update(s => s.IsHapticVibrationEnabled = value);
+            }
+            finally
+            {
+                _isSavingLocally = false;
+            }
+        }
+
+        partial void OnIsScrollEdgeFadeEnabledChanged(bool value)
+        {
+            if (_isUpdatingFromModel || _isSavingLocally) return;
+            _isSavingLocally = true;
+            try
+            {
+                _settingsService.Update(s => s.IsScrollEdgeFadeEnabled = value);
             }
             finally
             {
