@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.System;
-using Windows.UI.Core;
+using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
 using Journal.Common;
 using Journal.Controls;
 using Journal.Models;
@@ -107,10 +107,9 @@ namespace Journal.Views
             };
 
             // 注册原始输入失败时仍可使用控件事件，两条播放路径互斥。
-            ContentEditorBox.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, e) =>
-            {
-                if (!_keyboardInput.IsActive) PlayKeyFeedback(e.OriginalKey);
-            }), true);
+            KeyEventHandler previewKey = (_, e) => _keyboardInput.ProcessPreviewKey(e.OriginalKey, e.KeyStatus);
+            ContentEditorBox.AddHandler(UIElement.PreviewKeyDownEvent, previewKey, true);
+            ContentEditorBox.AddHandler(UIElement.PreviewKeyUpEvent, previewKey, true);
 
             // 3. 插入时间戳请求
             ViewModel.RequestInsertText += (textToInsert) =>
@@ -152,6 +151,8 @@ namespace Journal.Views
             // 5. 订阅设置变更，动态响应排版字体与字号（严格与 Loaded/Unloaded 生命周期对齐）
             this.Loaded += (s, e) =>
             {
+                if (MainWindow.Current is { } window)
+                    window.Activated += OnWindowActivated;
                 AppSettingsService.Instance.SettingsChanged -= OnSettingsChanged;
                 AppSettingsService.Instance.SettingsChanged += OnSettingsChanged;
                 AmbianceThemeEngine.AmbiancePaletteChanged -= OnAmbiancePaletteChanged;
@@ -176,6 +177,8 @@ namespace Journal.Views
 
             this.Unloaded += async (s, e) =>
             {
+                if (MainWindow.Current is { } window)
+                    window.Activated -= OnWindowActivated;
                 _keyboardInput.Stop();
                 try
                 {
@@ -460,16 +463,31 @@ namespace Journal.Views
             return true;
         }
 
+        private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
+        {
+            // 切到其他应用时正文可能保留逻辑焦点，后台松键不会收到 WM_INPUT。
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+                _keyboardInput.Stop();
+            else
+                UpdateKeyboardInput();
+        }
+
         private void UpdateKeyboardInput()
         {
             if (ContentEditorBox.IsLoaded && ContentEditorBox.FocusState != FocusState.Unfocused)
                 _keyboardInput.Start(MainWindow.GetActiveWindowHandle());
         }
 
-        private void PlayKeyFeedback(VirtualKey key)
+        private void PlayKeyFeedback(VirtualKey key, bool isRelease)
         {
             if (!ContentEditorBox.IsLoaded || ContentEditorBox.IsReadOnly ||
                 ContentEditorBox.FocusState == FocusState.Unfocused) return;
+            if (isRelease)
+            {
+                // 松开只播放普通键音，避免再次响铃或触发纸面回弹。
+                SoundEffectService.Instance.PlayKeyClick();
+                return;
+            }
             var sound = EditorKeyboardInput.GetSound(key, _isComposing);
             if (sound == EditorKeySound.Enter)
                 SoundEffectService.Instance.PlayEnterKey();

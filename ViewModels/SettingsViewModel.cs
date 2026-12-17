@@ -127,7 +127,7 @@ namespace Journal.ViewModels
         // 版本号取自 csproj 的 <Version>（随构建自动同步），避免硬编码后各版本间漂移
         [ObservableProperty]
         private string _appVersionText =
-            $"Jot v{System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.7.2"}";
+            $"Jot v{System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.7.3"}";
 
         // 岁月沉淀拟物渲染系统配置项
         [ObservableProperty]

@@ -1,16 +1,18 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace Journal.Controls;
 
 internal enum EditorKeySound { Click, Special, Enter }
 
 /// <summary>
-/// 仅在正文聚焦期间接收前台键盘的按下消息。IME 即使消费了 XAML 按键事件，
+/// 仅在正文聚焦期间接收前台键盘的按下和松开消息。IME 即使消费了 XAML 按键事件，
 /// 仍能收到对应的 WM_INPUT。保留系统的正常消息分发，不保存输入内容。
 /// </summary>
-internal sealed class EditorKeyboardInput(Action<VirtualKey> onKeyDown)
+internal sealed class EditorKeyboardInput(Action<VirtualKey, bool> onKeyFeedback)
 {
     private const uint WmInput = 0x00FF;
     private const uint WmNcDestroy = 0x0082;
@@ -18,12 +20,16 @@ internal sealed class EditorKeyboardInput(Action<VirtualKey> onKeyDown)
     private const uint RimTypeKeyboard = 1;
     private const uint RidevRemove = 1;
     private const ushort RiKeyBreak = 1;
+    private const ushort RiKeyE0 = 2;
+    private const ushort RiKeyE1 = 4;
     private const nuint SubclassId = 102;
 
     // Windows 每个进程仅允许一个同类原始输入目标。静态委托在本机回调期间保持存活。
     private static readonly SubclassProc WindowProc = OnWindowMessage;
     private static EditorKeyboardInput? s_active;
     private nint _window;
+    // 值表示本次按下是否出现过系统自动重复。无扫描码时才按虚拟键区分。
+    private readonly Dictionary<(nint Device, uint ScanCode, ushort Prefix, VirtualKey Fallback), bool> _pressed = new();
 
     public bool IsActive => s_active == this;
 
@@ -42,12 +48,14 @@ internal sealed class EditorKeyboardInput(Action<VirtualKey> onKeyDown)
         }
 
         _window = hwnd;
+        _pressed.Clear();
         s_active = this;
         return true;
     }
 
     public void Stop()
     {
+        _pressed.Clear();
         if (!IsActive) return;
         s_active = null;
         RegisterKeyboard(0, RidevRemove);
@@ -94,12 +102,42 @@ internal sealed class EditorKeyboardInput(Action<VirtualKey> onKeyDown)
         if (bytes == uint.MaxValue || bytes < headerSize + 16 || input.Header.Type != RimTypeKeyboard)
             return;
 
-        if (IsKeyDown(input.MakeCode, input.Flags, input.VKey))
-            onKeyDown((VirtualKey)input.VKey);
+        ProcessRawKey(input.Header.Device, input.MakeCode, input.Flags, (VirtualKey)input.VKey);
     }
 
-    internal static bool IsKeyDown(ushort makeCode, ushort flags, ushort virtualKey) =>
-        (flags & RiKeyBreak) == 0 && makeCode != 0xff && virtualKey is > 0 and < 0xff;
+    internal void ProcessRawKey(nint device, ushort makeCode, ushort flags, VirtualKey key)
+    {
+        if (makeCode == 0xff || (uint)key is 0 or >= 0xff) return;
+        ProcessKey(device, makeCode, (ushort)(flags & (RiKeyE0 | RiKeyE1)), key, (flags & RiKeyBreak) != 0);
+    }
+
+    internal void ProcessPreviewKey(VirtualKey key, CorePhysicalKeyStatus status)
+    {
+        if (IsActive || key == VirtualKey.None) return;
+        ProcessKey(0, status.ScanCode, status.IsExtendedKey ? RiKeyE0 : (ushort)0, key,
+            status.IsKeyReleased, status.WasKeyDown, status.RepeatCount);
+    }
+
+    private void ProcessKey(nint device, uint scanCode, ushort prefix, VirtualKey key,
+        bool isRelease, bool wasKeyDown = false, uint repeatCount = 1)
+    {
+        var id = (device, scanCode, prefix, scanCode == 0 ? key : VirtualKey.None);
+        if (isRelease)
+        {
+            // 短按仍只响一次。长按松开时响一次，忽略失焦前按下的键和重复松开。
+            if (_pressed.Remove(id, out bool repeated) && repeated)
+                onKeyFeedback(key, true);
+        }
+        else if (_pressed.ContainsKey(id))
+        {
+            _pressed[id] = true;
+        }
+        else if (!wasKeyDown)
+        {
+            _pressed.Add(id, repeatCount > 1);
+            onKeyFeedback(key, false);
+        }
+    }
 
     internal static EditorKeySound GetSound(VirtualKey key, bool composing) => key switch
     {

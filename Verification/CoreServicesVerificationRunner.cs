@@ -8,6 +8,7 @@ using Journal.Controls;
 using Journal.Models;
 using Journal.Services;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace Journal.Verification
 {
@@ -270,25 +271,23 @@ namespace Journal.Verification
                         throw new Exception("JSON with IsScrollEdgeFadeEnabled=false must deserialize as false");
                 });
 
-                RunTest("CV9: Pinyin KEAI1, key releases and rapid repeats", () =>
+                RunTest("CV9: Pinyin KEAI1 and rapid independent taps", () =>
                 {
-                    int clicks = 0;
-                    foreach (char key in "KEAI1")
+                    var clicks = new List<VirtualKey>();
+                    var input = new EditorKeyboardInput((key, release) =>
                     {
-                        if (EditorKeyboardInput.IsKeyDown(0, 0, key) &&
-                            EditorKeyboardInput.GetSound((VirtualKey)key, composing: true) == EditorKeySound.Click)
-                            clicks++;
-                        if (EditorKeyboardInput.IsKeyDown(0, 1, key))
-                            throw new Exception("Key release produced a second click");
+                        if (release || EditorKeyboardInput.GetSound(key, composing: true) != EditorKeySound.Click)
+                            throw new Exception("Unexpected feedback for a short tap");
+                        clicks.Add(key);
+                    });
+                    string keys = "KEAI1" + new string('K', 50);
+                    foreach (char key in keys)
+                    {
+                        input.ProcessRawKey(1, 0, 0, (VirtualKey)key);
+                        input.ProcessRawKey(1, 0, 1, (VirtualKey)key);
                     }
-                    if (clicks != 5) throw new Exception($"KEAI1 produced {clicks} clicks");
-                    if (!EditorKeyboardInput.IsKeyDown(0x1c, 2, (ushort)VirtualKey.Enter) ||
-                        EditorKeyboardInput.IsKeyDown(0x1c, 3, (ushort)VirtualKey.Enter) ||
-                        EditorKeyboardInput.IsKeyDown(0xff, 0, 'K') || EditorKeyboardInput.IsKeyDown(0, 0, 0xff))
-                        throw new Exception("Extended key or invalid keyboard packet misclassified");
-                    for (int i = 0; i < 50; i++)
-                        if (!EditorKeyboardInput.IsKeyDown(0x25, 0, 'K'))
-                            throw new Exception("Repeated key press was suppressed");
+                    if (!clicks.SequenceEqual(keys.Select(c => (VirtualKey)c)))
+                        throw new Exception("Missing or duplicated tap feedback");
                 });
 
                 RunTest("CV10: IME selection, newline, special and modifier keys", () =>
@@ -300,9 +299,77 @@ namespace Journal.Verification
                         if (EditorKeyboardInput.GetSound(key, true) != EditorKeySound.Special)
                             throw new Exception($"Missing special key feedback for {key}");
                     foreach (var key in new[] { VirtualKey.Shift, VirtualKey.Left, VirtualKey.Escape, VirtualKey.Control })
-                        if (!EditorKeyboardInput.IsKeyDown(0, 0, (ushort)key) ||
-                            EditorKeyboardInput.GetSound(key, false) != EditorKeySound.Click)
+                        if (EditorKeyboardInput.GetSound(key, false) != EditorKeySound.Click)
                             throw new Exception($"Missing key feedback for {key}");
+                });
+
+                RunTest("CV11: Held keys sound only on press and release", () =>
+                {
+                    var events = new List<(VirtualKey Key, bool Release)>();
+                    var input = new EditorKeyboardInput((key, release) => events.Add((key, release)));
+                    foreach (var key in new[] { VirtualKey.K, VirtualKey.Space, VirtualKey.Back, VirtualKey.Enter })
+                    {
+                        events.Clear();
+                        input.ProcessRawKey(1, 0, 1, key);
+                        for (int i = 0; i < 100; i++) input.ProcessRawKey(1, 0, 0, key);
+                        if (!events.SequenceEqual([(key, false)]))
+                            throw new Exception($"Holding {key} produced {events.Count} sounds before release");
+                        input.ProcessRawKey(1, 0, 1, key);
+                        input.ProcessRawKey(1, 0, 1, key);
+                        if (!events.SequenceEqual([(key, false), (key, true)]))
+                            throw new Exception($"Missing or duplicate release for {key}");
+                    }
+                });
+
+                RunTest("CV12: Overlapping keys, extended keys, devices and focus loss", () =>
+                {
+                    var events = new List<(VirtualKey Key, bool Release)>();
+                    var input = new EditorKeyboardInput((key, release) => events.Add((key, release)));
+                    input.ProcessRawKey(1, 0xff, 0, VirtualKey.K);
+                    input.ProcessRawKey(1, 0, 0, (VirtualKey)0xff);
+                    input.ProcessRawKey(1, 0x1c, 0, VirtualKey.Enter);
+                    input.ProcessRawKey(1, 0x1c, 2, VirtualKey.Enter);
+                    input.ProcessRawKey(1, 0x1c, 2, VirtualKey.Enter);
+                    input.ProcessRawKey(2, 0x1c, 2, VirtualKey.Enter);
+                    input.ProcessRawKey(1, 0x1c, 1, VirtualKey.Enter);
+                    input.ProcessRawKey(2, 0x1c, 3, VirtualKey.Enter);
+                    if (events.Count != 3 || events.Any(e => e != (VirtualKey.Enter, false)))
+                        throw new Exception("Main Enter, keypad Enter and separate keyboards must be independent");
+                    input.ProcessRawKey(1, 0x1c, 3, VirtualKey.Enter);
+                    if (events.Count != 4 || events[^1] != (VirtualKey.Enter, true))
+                        throw new Exception("Missing extended key release");
+
+                    events.Clear();
+                    input.ProcessRawKey(1, 0x25, 0, VirtualKey.K);
+                    input.ProcessRawKey(1, 0x25, 0, VirtualKey.K);
+                    input.ProcessRawKey(1, 0x12, 0, VirtualKey.E);
+                    input.Stop();
+                    input.ProcessRawKey(1, 0x25, 1, VirtualKey.K);
+                    input.ProcessRawKey(1, 0x12, 0, VirtualKey.E);
+                    if (!events.SequenceEqual([(VirtualKey.K, false), (VirtualKey.E, false), (VirtualKey.E, false)]))
+                        throw new Exception("Focus loss left a pending release or blocked a new press");
+                });
+
+                RunTest("CV13: XAML fallback repeats and packed repeat counts", () =>
+                {
+                    var events = new List<bool>();
+                    var input = new EditorKeyboardInput((_, release) => events.Add(release));
+                    var down = new CorePhysicalKeyStatus { ScanCode = 0x25, RepeatCount = 1 };
+                    var repeat = down;
+                    repeat.WasKeyDown = true;
+                    var up = repeat;
+                    up.IsKeyReleased = true;
+                    input.ProcessPreviewKey(VirtualKey.K, repeat);
+                    input.ProcessPreviewKey(VirtualKey.K, up);
+                    input.ProcessPreviewKey(VirtualKey.K, down);
+                    for (int i = 0; i < 50; i++) input.ProcessPreviewKey(VirtualKey.K, repeat);
+                    if (!events.SequenceEqual([false])) throw new Exception("XAML repeated while held");
+                    input.ProcessPreviewKey(VirtualKey.K, up);
+                    down.RepeatCount = 3;
+                    input.ProcessPreviewKey(VirtualKey.K, down);
+                    input.ProcessPreviewKey(VirtualKey.K, up);
+                    if (!events.SequenceEqual([false, true, false, true]))
+                        throw new Exception("XAML did not pair the press and release");
                 });
             }
             finally
