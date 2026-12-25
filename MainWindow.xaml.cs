@@ -138,6 +138,101 @@ namespace Journal
 
             // 6. 统一窗口关闭与资源释放逻辑
             this.Closed += OnWindowClosed;
+
+            // 7. 绑定自动更新退出协调与静默检查生命周期
+            SetupAutoUpdater();
+        }
+
+        private string? _lastAutoPromptedUpdateVersion;
+
+        private void SetupAutoUpdater()
+        {
+            var updater = AppUpdateService.Instance;
+            updater.PrepareForQuitAsync = PrepareForUpdateQuitAsync;
+            updater.QuitApp = ForceCloseForUpdate;
+            updater.StateChanged -= OnUpdaterStateChanged;
+            updater.StateChanged += OnUpdaterStateChanged;
+
+            if (this.Content is FrameworkElement rootFe)
+            {
+                void OnFirstLoaded(object s, RoutedEventArgs e)
+                {
+                    rootFe.Loaded -= OnFirstLoaded;
+                    var prevFailure = updater.LastPreviousFailure;
+                    if (prevFailure != null && rootFe.XamlRoot != null)
+                    {
+                        _ = Views.UpdateDialogController.ShowPreviousFailureDialogAsync(rootFe.XamlRoot, prevFailure);
+                    }
+                    bool autoEnabled = AppSettingsService.Instance.CurrentSettings.AutoCheckUpdates;
+                    updater.ConfigureAutoCheck(autoEnabled, defer: prevFailure != null);
+                }
+
+                rootFe.Loaded += OnFirstLoaded;
+            }
+        }
+
+        private void OnUpdaterStateChanged(object? sender, UpdateStateSnapshot snapshot)
+        {
+            if (snapshot.Phase != UpdatePhase.Available || snapshot.Update == null) return;
+            string latest = snapshot.Update.LatestVersion;
+            if (string.Equals(latest, AppSettingsService.Instance.CurrentSettings.IgnoredUpdateVersion, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (string.Equals(latest, _lastAutoPromptedUpdateVersion, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            _lastAutoPromptedUpdateVersion = latest;
+            this.DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (this.Content?.XamlRoot != null)
+                {
+                    _ = Views.UpdateDialogController.ShowUpdateDialogAsync(this.Content.XamlRoot, this.DispatcherQueue);
+                }
+            });
+        }
+
+        public async Task<bool> PrepareForUpdateQuitAsync()
+        {
+            var dq = this.DispatcherQueue;
+            if (dq == null) return false;
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool enqueued = dq.TryEnqueue(async () =>
+            {
+                try
+                {
+                    await DiaryIndexService.Instance.WaitForPendingSaveAsync();
+                    var editor = Views.ShellPage.Current?.CachedEditorPage;
+                    if (editor != null && editor.ViewModel.HasUnsavedChanges)
+                    {
+                        await editor.FlushAndSaveCurrentAsync();
+                        if (editor.ViewModel.LastSaveFailed || editor.ViewModel.HasUnsavedChanges)
+                        {
+                            tcs.TrySetResult(false);
+                            return;
+                        }
+                    }
+
+                    CommitCurrentWindowBounds();
+                    await AppSettingsService.Instance.SaveAsync();
+                    tcs.TrySetResult(true);
+                }
+                catch
+                {
+                    tcs.TrySetResult(false);
+                }
+            });
+
+            if (!enqueued) return false;
+            return await tcs.Task;
+        }
+
+        public void ForceCloseForUpdate()
+        {
+            this.DispatcherQueue?.TryEnqueue(() =>
+            {
+                _isCloseConfirmed = true;
+                this.Close();
+            });
         }
 
         private void OnAppSettingsChanged(object? sender, AppSettings settings)
@@ -161,6 +256,8 @@ namespace Journal
             try
             {
                 AppSettingsService.Instance.SettingsChanged -= OnAppSettingsChanged;
+                AppUpdateService.Instance.StateChanged -= OnUpdaterStateChanged;
+                AppUpdateService.Instance.Dispose();
             }
             catch { }
 

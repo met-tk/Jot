@@ -127,7 +127,34 @@ namespace Journal.ViewModels
         // 版本号取自 csproj 的 <Version>（随构建自动同步），避免硬编码后各版本间漂移
         [ObservableProperty]
         private string _appVersionText =
-            $"Jot v{System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.7.3"}";
+            $"Jot v{System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.8.0"}";
+
+        // 应用自动更新状态
+        [ObservableProperty]
+        private bool _autoCheckUpdates = true;
+
+        [ObservableProperty]
+        private string _updateModeDisplayText = "开发版";
+
+        [ObservableProperty]
+        private string _updateStatusText = "GitHub Releases";
+
+        [ObservableProperty]
+        private string _updateErrorText = string.Empty;
+
+        [ObservableProperty]
+        private bool _isCheckingUpdates;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(CanCheckUpdates))]
+        private bool _isUpdateBusy;
+
+        public bool CanCheckUpdates => !IsUpdateBusy;
+
+        [ObservableProperty]
+        private bool _hasAvailableUpdate;
+
+        private Microsoft.UI.Dispatching.DispatcherQueue? _dispatcherQueue;
 
         // 岁月沉淀拟物渲染系统配置项
         [ObservableProperty]
@@ -209,14 +236,94 @@ namespace Journal.ViewModels
 
         public void Subscribe()
         {
+            _dispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             _settingsService.SettingsChanged -= OnSettingsChanged;
             _settingsService.SettingsChanged += OnSettingsChanged;
+            AppUpdateService.Instance.StateChanged -= OnUpdateStateChanged;
+            AppUpdateService.Instance.StateChanged += OnUpdateStateChanged;
+            ApplyUpdateSnapshot(AppUpdateService.Instance.CurrentState);
             RefreshTrashStatus();
         }
 
         public void Unsubscribe()
         {
             _settingsService.SettingsChanged -= OnSettingsChanged;
+            AppUpdateService.Instance.StateChanged -= OnUpdateStateChanged;
+        }
+
+        private void OnUpdateStateChanged(object? sender, UpdateStateSnapshot snapshot)
+        {
+            if (_dispatcherQueue != null)
+            {
+                _dispatcherQueue.TryEnqueue(() => ApplyUpdateSnapshot(snapshot));
+            }
+            else
+            {
+                ApplyUpdateSnapshot(snapshot);
+            }
+        }
+
+        private void ApplyUpdateSnapshot(UpdateStateSnapshot snapshot)
+        {
+            UpdateModeDisplayText = UpdateFormatHelper.ModeDisplayName(snapshot.Mode);
+            AppVersionText = $"Jot v{snapshot.CurrentVersion} · {UpdateModeDisplayText}";
+            IsCheckingUpdates = snapshot.Phase == UpdatePhase.Checking;
+            IsUpdateBusy = UpdateFormatHelper.IsUpdating(snapshot.Phase) || IsCheckingUpdates;
+            HasAvailableUpdate = snapshot.Update != null;
+
+            if (snapshot.Phase == UpdatePhase.Error)
+            {
+                UpdateErrorText = snapshot.Error;
+                UpdateStatusText = string.IsNullOrWhiteSpace(snapshot.Error) ? "检查更新失败" : snapshot.Error;
+            }
+            else if (snapshot.Phase == UpdatePhase.Checking)
+            {
+                UpdateErrorText = string.Empty;
+                UpdateStatusText = "正在检查更新…";
+            }
+            else if (snapshot.Update != null)
+            {
+                UpdateErrorText = string.Empty;
+                UpdateStatusText = $"发现新版本 v{snapshot.Update.LatestVersion}";
+            }
+            else if (snapshot.Phase == UpdatePhase.UpToDate)
+            {
+                UpdateErrorText = string.Empty;
+                UpdateStatusText = "当前已是最新版本";
+            }
+            else
+            {
+                UpdateErrorText = string.Empty;
+                UpdateStatusText = "GitHub Releases";
+            }
+        }
+
+        partial void OnAutoCheckUpdatesChanged(bool value)
+        {
+            if (_isUpdatingFromModel || _isSavingLocally) return;
+            _isSavingLocally = true;
+            try
+            {
+                _settingsService.Update(s => s.AutoCheckUpdates = value);
+                AppUpdateService.Instance.ConfigureAutoCheck(value);
+            }
+            finally
+            {
+                _isSavingLocally = false;
+            }
+        }
+
+        [RelayCommand]
+        public async Task CheckForUpdatesAsync()
+        {
+            if (IsUpdateBusy) return;
+            var result = await AppUpdateService.Instance.CheckForUpdatesAsync(silent: false);
+            if (result.Update != null
+                && string.Equals(result.Update.LatestVersion, _settingsService.CurrentSettings.IgnoredUpdateVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                _settingsService.Update(s => s.IgnoredUpdateVersion = null);
+            }
+            ApplyUpdateSnapshot(result);
         }
 
         private void LoadFromSettings(AppSettings s)
@@ -247,6 +354,7 @@ namespace Journal.ViewModels
                 AgingPaperIntensityPercent = Math.Round(s.AgingPaperIntensity * 100.0, 0);
                 AgingInkIntensityPercent = Math.Round(s.AgingInkIntensity * 100.0, 0);
                 SelectedAgingPaperBlendMode = string.IsNullOrWhiteSpace(s.AgingPaperBlendMode) ? "Auto" : s.AgingPaperBlendMode;
+                AutoCheckUpdates = s.AutoCheckUpdates;
                 UpdateAgingTextureDisplayNames();
                 RefreshAgingCacheSize();
                 RefreshTrashStatus();

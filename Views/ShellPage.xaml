@@ -301,6 +301,15 @@
                                       HorizontalAlignment="Center"
                                       VerticalAlignment="Center"
                                       Visibility="Collapsed" />
+                            <Border x:Name="UpdateBadgeDot"
+                                    Width="7"
+                                    Height="7"
+                                    CornerRadius="3.5"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Top"
+                                    Margin="0,7,7,0"
+                                    Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                    Visibility="Collapsed" />
                         </Grid>
                     </Button>
                 </StackPanel>

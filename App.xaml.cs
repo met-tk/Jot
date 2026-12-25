@@ -30,6 +30,7 @@ namespace Journal
             provider.Register<AppSettingsService>(AppSettingsService.Instance);
             provider.Register<AgingEngineService>(AgingEngineService.Instance);
             provider.Register<SoundEffectService>(SoundEffectService.Instance);
+            provider.Register<AppUpdateService>(AppUpdateService.Instance);
 
             try
             {
@@ -112,6 +113,7 @@ namespace Journal
             // 1. 初始化全局应用设置持久化服务并同步音效引擎
             await AppSettingsService.Instance.InitializeAsync();
             var settings = AppSettingsService.Instance.CurrentSettings;
+            AppUpdateService.Instance.InitializeStartupState();
             SoundEffectService.Instance.SetEnabled(settings.IsSoundEnabled);
             SoundEffectService.Instance.SetTheme(settings.SoundTheme);
             SoundEffectService.Instance.SetSaveTheme(settings.SaveSoundTheme);
@@ -123,6 +125,7 @@ namespace Journal
                 SoundEffectService.Instance.SetTheme(cfg.SoundTheme);
                 SoundEffectService.Instance.SetSaveTheme(cfg.SaveSoundTheme);
                 SoundEffectService.Instance.SetVolume(cfg.SoundVolume);
+                AppUpdateService.Instance.ConfigureAutoCheck(cfg.AutoCheckUpdates);
             };
 
             // 后台异步预热并校验本地 Assets 音频文件（避免阻塞冷启动 UI 线程）

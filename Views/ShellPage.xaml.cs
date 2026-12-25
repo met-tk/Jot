@@ -35,12 +35,36 @@ namespace Journal.Views
             {
                 Journal.Services.AmbianceThemeEngine.AmbiancePaletteChanged -= OnAmbiancePaletteChanged;
                 Journal.Services.AmbianceThemeEngine.AmbiancePaletteChanged += OnAmbiancePaletteChanged;
+                Journal.Services.AppUpdateService.Instance.StateChanged -= OnUpdateStateChanged;
+                Journal.Services.AppUpdateService.Instance.StateChanged += OnUpdateStateChanged;
                 RefreshNavigationThemeBrushes();
+                RefreshUpdateBadge(Journal.Services.AppUpdateService.Instance.CurrentState);
             };
             this.Unloaded += (s, e) =>
             {
                 Journal.Services.AmbianceThemeEngine.AmbiancePaletteChanged -= OnAmbiancePaletteChanged;
+                Journal.Services.AppUpdateService.Instance.StateChanged -= OnUpdateStateChanged;
             };
+        }
+
+        private void OnUpdateStateChanged(object? sender, Journal.Services.UpdateStateSnapshot snapshot)
+        {
+            this.DispatcherQueue.TryEnqueue(() => RefreshUpdateBadge(snapshot));
+        }
+
+        private void RefreshUpdateBadge(Journal.Services.UpdateStateSnapshot snapshot)
+        {
+            if (UpdateBadgeDot == null) return;
+            bool showDot = snapshot.Update != null
+                && !string.Equals(
+                    snapshot.Update.LatestVersion,
+                    Journal.Services.AppSettingsService.Instance.CurrentSettings.IgnoredUpdateVersion,
+                    StringComparison.OrdinalIgnoreCase);
+            UpdateBadgeDot.Visibility = showDot ? Visibility.Visible : Visibility.Collapsed;
+            if (Journal.Services.AmbianceThemeEngine.AccentBrush != null)
+            {
+                UpdateBadgeDot.Background = Journal.Services.AmbianceThemeEngine.AccentBrush;
+            }
         }
 
         private void OnAmbiancePaletteChanged()
@@ -88,6 +112,10 @@ namespace Journal.Views
             {
                 ShellIslandContainer.Background = Journal.Services.AmbianceThemeEngine.ShellIslandBackgroundBrush;
                 ShellIslandContainer.BorderBrush = Journal.Services.AmbianceThemeEngine.ShellIslandBorderBrush;
+            }
+            if (UpdateBadgeDot != null && Journal.Services.AmbianceThemeEngine.AccentBrush != null)
+            {
+                UpdateBadgeDot.Background = Journal.Services.AmbianceThemeEngine.AccentBrush;
             }
         }
 

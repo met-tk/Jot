@@ -49,6 +49,10 @@ namespace Journal.Models
         public bool IsWindowMaximized { get; set; } = false;
         public double CalendarZoomFactor { get; set; } = 1.0;
 
+        // 7. 应用自动更新偏好
+        public bool AutoCheckUpdates { get; set; } = true;
+        public string? IgnoredUpdateVersion { get; set; } = null;
+
         /// <summary>
         /// 生成专为 WinUI 3 XAML / DirectWrite 渲染引擎优化并带缓存的 FontFamily 实例，
         /// 消除可变光学轴字体复合链导致中文回退字形测量宽度偏窄与重复实例化开销。
@@ -116,7 +120,9 @@ namespace Journal.Models
                 WindowWidth = this.WindowWidth,
                 WindowHeight = this.WindowHeight,
                 IsWindowMaximized = this.IsWindowMaximized,
-                CalendarZoomFactor = this.CalendarZoomFactor
+                CalendarZoomFactor = this.CalendarZoomFactor,
+                AutoCheckUpdates = this.AutoCheckUpdates,
+                IgnoredUpdateVersion = this.IgnoredUpdateVersion
             };
         }
     }

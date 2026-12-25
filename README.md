@@ -4,7 +4,7 @@
   <p><strong>A simple and elegant journaling app · 纯粹、优雅的桌面沉浸式日记应用</strong></p>
   <p>
     <a href="https://github.com/met-tk/Jot/releases/latest">
-      <img src="https://img.shields.io/badge/Release-v1.7.3-107C41?style=flat-square" alt="Release v1.7.3" />
+      <img src="https://img.shields.io/badge/Release-v1.8.0-107C41?style=flat-square" alt="Release v1.8.0" />
     </a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Framework-.NET%208%20%2B%20WinUI%203-512BD4?style=flat-square" alt="Framework" />
@@ -73,13 +73,19 @@
   - **原子写入**：通过 `.tmp` 临时文件原子替换落盘，杜绝断电损坏；
   - **双层配额备份（Backups）**：单日与全局配额防挤出隔离，每次修改自动创建历史快照；
   - **安全回收站（Trash）**：删除操作默认移入 `Trash/` 回收站目录，支持一键还原。
+- **GitHub 与多源镜像自动更新**：
+  - 支持 **安装版**（`Jot_Setup_v*.exe`）与 **便携版**（`Jot_Portable_v*.zip`）双分发形态无缝更新，并提供 `Jot-updates.json` 跨端兼容清单；
+  - 三级发现链路：GitHub Releases API → 官方 `Jot-updates.json` → 内置镜像与 MirrorHub 动态节点防女巫共识（至少两个不同根域一致且含至少一个内置镜像）；
+  - 多源并发竞速下载、失败冷却、严格 SHA-256 校验、Zip Slip 防护与便携版回滚保护，更新提交前强制保存未保存日记。
 
 ---
 
 ## 下载与安装 (Installation)
 
-前往 [**Releases 页面**](https://github.com/met-tk/Jot/releases/latest) 下载最新安装包 **`Jot_Setup_v1.7.3.exe`**：
-- 内置独立 .NET 8 与 Windows App SDK 运行时，**无需额外安装任何环境**，双击即可完成安装与桌面快捷方式创建。
+前往 [**Releases 页面**](https://github.com/met-tk/Jot/releases/latest) 下载最新版本：
+- **安装版 `Jot_Setup_v1.8.0.exe`**：内置独立 .NET 8 与 Windows App SDK 运行时，**无需额外安装任何环境**，双击即可完成安装、桌面快捷方式创建与后续应用内静默更新。
+- **便携版 `Jot_Portable_v1.8.0.zip`**：解压即用，支持应用内原地回滚式自动更新。
+- **校验与清单**：`Jot_v1.8.0_SHA256SUMS.txt` 与 `Jot-updates.json`（也可通过 `scripts/prepare-release.ps1` 本地一键生成）。
 
 ---
 

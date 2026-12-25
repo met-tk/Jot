@@ -74,6 +74,13 @@ namespace Journal
                     return;
                 }
 
+                if (string.Equals(args[0], "--verify-updater", StringComparison.OrdinalIgnoreCase))
+                {
+                    int exitCode = Verification.UpdaterVerificationRunner.RunTests();
+                    Environment.Exit(exitCode);
+                    return;
+                }
+
                 if (string.Equals(args[0], "--verify-all", StringComparison.OrdinalIgnoreCase))
                 {
                     int e0 = Verification.CoreServicesVerificationRunner.RunTests();
@@ -81,9 +88,17 @@ namespace Journal
                     int e2 = Verification.AgingVerificationRunner.RunM2Tests();
                     int e3 = Verification.AgingVerificationRunner.RunM3Tests();
                     int e4 = Verification.AgingVerificationRunner.RunTextureStorageTests();
-                    Environment.Exit((e0 == 0 && e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0) ? 0 : 1);
+                    int e5 = Verification.UpdaterVerificationRunner.RunTests();
+                    Environment.Exit((e0 == 0 && e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0 && e5 == 0) ? 0 : 1);
                     return;
                 }
+            }
+
+            // 更新交接期间若已有后台更新助手正在替换程序文件，立即退出避免占用文件
+            if (Services.AppUpdateService.IsUpdateWorkerActive(Services.JournalPaths.DataDirectory))
+            {
+                Environment.Exit(0);
+                return;
             }
 
             // 具名互斥体单实例保护 (Scoped to Local User Session)，妥善接管上次异常退出遗留的 AbandonedMutex

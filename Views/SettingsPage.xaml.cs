@@ -63,5 +63,13 @@ namespace Journal.Views
                 Debug.WriteLine($"[FeedbackEmail_Click Error] {ex.Message}");
             }
         }
+
+        private async void OpenUpdateDialog_Click(object sender, RoutedEventArgs e)
+        {
+            if (this.XamlRoot != null)
+            {
+                await UpdateDialogController.ShowUpdateDialogAsync(this.XamlRoot, this.DispatcherQueue);
+            }
+        }
     }
 }
